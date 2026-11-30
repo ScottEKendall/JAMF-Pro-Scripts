@@ -27,3 +27,16 @@ Successful completion
 ||       Fixed variable names in the defaults file section
 | 2.0 | Updated SD Version requirements to 3.1.0
 ||       Added ability to set subtitle, color, and padding from defaults file
+| 2.1 | Improved FileVault recovery key generation and escrow workflow
+||      Added validation and error handling for fdesetup key regeneration
+||      Added validation of Jamf inventory submission
+||      Added explicit Jamf binary availability checks
+||      Added FileVault Personal Recovery Key status validation
+||      Improved logged-in user password validation and retry handling
+||      Added XML escaping for credentials passed to fdesetup
+||      Improved handling of SwiftDialog exit codes and returned password data
+||      Added contextual help explaining password requirements and FileVault recovery keys
+||      Improved success, failure, and logging messages
+||      Improved credential handling and removal of sensitive command output from logs
+||      Improved function return-code handling throughout the workflow
+||      General code cleanup and reliability improvements
