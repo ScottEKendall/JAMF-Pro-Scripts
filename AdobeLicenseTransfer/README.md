@@ -20,3 +20,8 @@ Results message after form
 | 1.5 | Changed JAMF 'policy -trigger' to JAMF 'policy -event'
 | 2.0 | Updated SD Version requirements to 3.1.0
 ||       Added ability to set subtitle, color, and padding from defaults file
+| 2.1 | Added SwiftDialog version and support-file validation
+||       Added form input and returned-data validation
+||       Improved cancel, error, and exit-code handling
+||       Improved clipboard handling and logging
+||       Refactored dialog construction and general script reliability
