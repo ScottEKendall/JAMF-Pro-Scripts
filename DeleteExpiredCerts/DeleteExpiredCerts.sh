@@ -493,13 +493,7 @@ function parse_keychain ()
 
         logMe "Scanning keychain: ${kc}"
 
-        if ! certs_with_hashes=$(
-            /usr/bin/security find-certificate \
-                -a \
-                -Z \
-                -p \
-                "$kc" 2>/dev/null
-        ); then
+        if ! certs_with_hashes=$(/usr/bin/security find-certificate -a -Z -p "$kc" 2>/dev/null); then
             logMe "ERROR: Unable to read certificates from keychain: ${kc}"
             processing_failed=1
             continue
@@ -527,12 +521,7 @@ function parse_keychain ()
                         processing_failed=1
 
                     else
-                        process_certificate \
-                            "$mode" \
-                            "$current_pem" \
-                            "$current_hash" \
-                            "$kc" ||
-                            processing_failed=1
+                        process_certificate "$mode" "$current_pem" "$current_hash" "$kc" || processing_failed=1
                     fi
                 fi
 
@@ -565,12 +554,7 @@ function parse_keychain ()
                 processing_failed=1
 
             else
-                process_certificate \
-                    "$mode" \
-                    "$current_pem" \
-                    "$current_hash" \
-                    "$kc" ||
-                    processing_failed=1
+                process_certificate "$mode" "$current_pem" "$current_hash" "$kc" || processing_failed=1
             fi
         fi
     done
@@ -676,7 +660,6 @@ function certificate_exists_in_keychain ()
             return 0
         fi
     done <<< "$certificate_output"
-
     return 1
 }
 
@@ -800,21 +783,12 @@ function process_certificate ()
     not_after="${not_after#notAfter=}"
     subject="${subject#subject=}"
 
-    expiration_date=$(
-        print -r -- "$not_after" |
-            /usr/bin/awk '{ print $1, $2, $4 }'
-    )
+    expiration_date=$(print -r -- "$not_after" | /usr/bin/awk '{ print $1, $2, $4 }')
 
     (( TOTAL_CANDIDATE_CERTS++ ))
 
     if [[ "$mode" == "view" ]]; then
-        cert=$(
-            /usr/bin/printf "%-20s | %-12s | %-30.50s" \
-                "$short_hash" \
-                "$expiration_date" \
-                "$subject"
-        )
-
+        cert=$(/usr/bin/printf "%-20s | %-12s | %-30.50s" "$short_hash" "$expiration_date" "$subject")
         KEYCHAIN_CERTS+="${cert}<br>"
         logMe "Found certificate eligible for removal in ${keychain_name}: ${cert}"
         return 0
@@ -867,13 +841,7 @@ function process_certificate ()
         return 1
     fi
 
-    if ! backup_hash=$(
-        /usr/bin/openssl x509 \
-            -in "$backup_file" \
-            -noout \
-            -fingerprint \
-            -sha1 2>/dev/null
-    ); then
+    if ! backup_hash=$(/usr/bin/openssl x509 -in "$backup_file" -noout -fingerprint -sha1 2>/dev/null); then
         logMe "ERROR: Certificate backup validation failed for ${short_hash}. Deletion skipped."
         /bin/rm -f -- "$backup_file"
         (( TOTAL_FAILED_CERTS++ ))
@@ -916,11 +884,7 @@ function process_certificate ()
 
     logMe "Backed up and verified certificate ${short_hash} to ${backup_file}"
 
-    if ! delete_output=$(
-        /usr/bin/security delete-certificate \
-            -Z "$hash" \
-            "$kc_path" 2>&1
-    ); then
+    if ! delete_output=$(/usr/bin/security delete-certificate -Z "$hash" "$kc_path" 2>&1); then
         (( TOTAL_FAILED_CERTS++ ))
 
         if [[ -n "$delete_output" ]]; then
@@ -972,12 +936,7 @@ function certificate_is_ca ()
         return 2
     fi
 
-    if ! basic_constraints=$(
-        print -r -- "$pem" |
-            /usr/bin/openssl x509 \
-                -noout \
-                -ext basicConstraints 2>/dev/null
-    ); then
+    if ! basic_constraints=$(print -r -- "$pem" | /usr/bin/openssl x509 -noout -ext basicConstraints 2>/dev/null); then
         return 2
     fi
 
