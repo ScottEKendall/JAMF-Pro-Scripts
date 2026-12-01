@@ -96,14 +96,22 @@ DIALOG_INSTALL_POLICY="install_SwiftDialog"
 #
 # Matching is case-insensitive and uses the complete OpenSSL DN output.
 typeset -a PROTECTED_SUBJECT_PATTERNS=(
+    # Apple / macOS
     "O=System Identity"
     "O=Apple Inc."
     "OU=Apple Certification Authority"
+
+    # Adobe PKI
+    "O=Adobe Systems"
 )
 
 typeset -a PROTECTED_ISSUER_PATTERNS=(
+    # Apple PKI
     "O=Apple Inc."
     "OU=Apple Certification Authority"
+
+    # Adobe PKI
+    "O=Adobe Systems"
 )
 
 
