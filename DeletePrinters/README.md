@@ -17,4 +17,11 @@ Confirmation Screen
 | 1.0 |  Initial Release |
 | 2.0 | Updated SD Version requirements to 3.1.0
 ||       Added ability to set subtitle, color, and padding from defaults file
+| 3.0 | Redesigned printer selection and removal workflow
+||       Added SwiftDialog printer status display and confirmation before removal
+||      Added printer queue validation before executing lpadmin removal
+||      Added secure temporary JSON and command file handling with automatic cleanup
+||      Improved SwiftDialog installation/version validation and support-file handling
+||      Added JSON-safe list item and dropdown generation
+||      Improved CUPS printer status detection and error handling
 

@@ -12,6 +12,13 @@
 # 1.0 - Initial
 # 2.0 - Updated SD Version requirements to 3.1.0
 #       Added ability to set subtitle, color, and padding from defaults file
+# 3.0 - Redesigned printer selection and removal workflow
+#       Added SwiftDialog printer status display and confirmation before removal
+#       Added printer queue validation before executing lpadmin removal
+#       Added secure temporary JSON and command file handling with automatic cleanup
+#       Improved SwiftDialog installation/version validation and support-file handling
+#       Added JSON-safe list item and dropdown generation
+#       Improved CUPS printer status detection and error handling
 
 ######################################################################################################
 #
@@ -22,16 +29,6 @@
 SCRIPT_NAME="RemovePrinters"
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 LOGGED_IN_USER=$( scutil <<< "show State:/Users/ConsoleUser" | awk '/Name :/ && ! /loginwindow/ { print $3 }' )
-USER_DIR=$( dscl . -read /Users/${LOGGED_IN_USER} NFSHomeDirectory | awk '{ print $2 }' )
-USER_UID=$(id -u "$LOGGED_IN_USER")
-
-FREE_DISK_SPACE=$(($( /usr/sbin/diskutil info / | /usr/bin/grep "Free Space" | /usr/bin/awk '{print $6}' | /usr/bin/cut -c 2- ) / 1024 / 1024 / 1024 ))
-MACOS_NAME=$(sw_vers -productName)
-MACOS_VERSION=$(sw_vers -productVersion)
-MAC_RAM=$(($(sysctl -n hw.memsize) / 1024**3))" GB"
-MAC_CPU=$(sysctl -n machdep.cpu.brand_string)
-
-ICON_FILES="/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/"
 
 # Swift Dialog version requirements
 
@@ -45,12 +42,6 @@ case $HOUR in
 esac
 SD_DIALOG_GREETING="Good $GREET"
 
-# Make some temp files
-
-JSON_DIALOG_BLOB=$(mktemp "/var/tmp/${SCRIPT_NAME}_json.XXXXX")
-DIALOG_COMMAND_FILE=$(mktemp "/var/tmp/${SCRIPT_NAME}_cmd.XXXXX")
-chmod 666 $JSON_DIALOG_BLOB
-chmod 666 $DIALOG_COMMAND_FILE
 ###################################################
 #
 # App Specific variables (Feel free to change these)
@@ -59,21 +50,20 @@ chmod 666 $DIALOG_COMMAND_FILE
    
 # See if there is a "defaults" file...if so, read in the contents
 DEFAULTS_DIR="/Library/Managed Preferences/com.gianteaglescript.defaults.plist"
-if [[ -f "$DEFAULTS_DIR" ]]; then
-    echo "Found Defaults Files.  Reading in Info"
-    SUPPORT_DIR=$(defaults read "$DEFAULTS_DIR" SupportFiles)
-    SD_BANNER_IMAGE=$(defaults read "$DEFAULTS_DIR" BannerImage)
-    BANNER_TEXT_PADDING=$(defaults read "$DEFAULTS_DIR" BannerPadding)
-    BANNER_SUBTITLE=$(defaults read "$DEFAULTS_DIR" BannerSubtitle)
-    BANNER_TEXT_COLOR=$(defaults read "$DEFAULTS_DIR" TitleFontColor)
-else
-    SUPPORT_DIR="/Library/Application Support/GiantEagle"
-    SD_BANNER_IMAGE="GE_SD_BannerImage.png"
-    BANNER_TEXT_PADDING=10 #10 spaces to accommodate for icon offset
-    BANNER_SUBTITLE=""
+echo "Setting Default values"
+SUPPORT_DIR=$(defaults read "$DEFAULTS_DIR" SupportFiles 2>/dev/null) || SUPPORT_DIR="/Library/Application Support/GiantEagle"
+SD_BANNER_IMAGE=$(defaults read "$DEFAULTS_DIR" BannerImage 2>/dev/null) || SD_BANNER_IMAGE="GE_SD_BannerImage.png"
+BANNER_TEXT_PADDING=$(defaults read "$DEFAULTS_DIR" BannerPadding 2>/dev/null) || BANNER_TEXT_PADDING=10
+BANNER_SUBTITLE=$(defaults read "$DEFAULTS_DIR" BannerSubtitle 2>/dev/null) || BANNER_SUBTITLE=""
+BANNER_TEXT_COLOR=$(defaults read "$DEFAULTS_DIR" TitleFontColor 2>/dev/null) || BANNER_TEXT_COLOR="white"
+
+SUPPORT_DIR="${SUPPORT_DIR%/}"
+
+if [[ "${SD_BANNER_IMAGE#/SupportFiles/}" != "$SD_BANNER_IMAGE" ]]; then
+    SD_BANNER_IMAGE="${SUPPORT_DIR}/${SD_BANNER_IMAGE#/}"
+elif [[ "${SD_BANNER_IMAGE:0:1}" != "/" ]]; then
+    SD_BANNER_IMAGE="${SUPPORT_DIR}/${SD_BANNER_IMAGE}"
 fi
-[[ -e $SUPPORT_DIR/$SD_BANNER_IMAGE ]] && SD_BANNER_IMAGE="$SUPPORT_DIR/$SD_BANNER_IMAGE"
-[[ -z "$BANNER_TEXT_COLOR" ]] && BANNER_TEXT_COLOR="white"
 
 # Log files location
 
@@ -83,7 +73,7 @@ LOG_FILE="${SUPPORT_DIR}/logs/${SCRIPT_NAME}.log"
 
 SD_WINDOW_TITLE="Remove Printers"
 SD_ICON_FILE="/System/Library/CoreServices/AddPrinter.app"
-OVERLAY_ICON="SF=trash.fill,color=black"
+SD_OVERLAY_ICON="SF=trash.fill,color=black"
 
 SUPPORT_FILE_INSTALL_POLICY="install_SymFiles"
 DIALOG_INSTALL_POLICY="install_SwiftDialog"
@@ -96,9 +86,6 @@ DIALOG_INSTALL_POLICY="install_SwiftDialog"
 
 JAMF_LOGGED_IN_USER=${3:-"$LOGGED_IN_USER"}    # Passed in by JAMF automatically
 SD_FIRST_NAME="${(C)${JAMF_LOGGED_IN_USER%%.*}}"
-CLIENT_ID=${4}                               # user name for JAMF Pro
-CLIENT_SECRET=${5}
-[[ ${#CLIENT_ID} -gt 30 ]] && JAMF_TOKEN="new" || JAMF_TOKEN="classic" #Determine with JAMF credentials we are using 
 
 ####################################################################################################
 #
@@ -108,7 +95,30 @@ CLIENT_SECRET=${5}
 
 function admin_user ()
 {
-    [[ $UID -eq 0 ]] && return 0 || return 1
+    (( UID == 0 ))
+}
+
+function check_for_sudo ()
+{
+    if ! admin_user; then
+        print -u2 -r -- "ERROR: This script must be run as root."
+        return 1
+    fi
+
+    return 0
+}
+
+function check_logged_in_user ()
+{    
+    # PURPOSE: Make sure there is a logged in user
+    # RETURN: None
+    # EXPECTED: $LOGGED_IN_USER
+    if [[ -z "$LOGGED_IN_USER" ]] || [[ "$LOGGED_IN_USER" == "loginwindow" ]]; then
+        logMe "INFO: No user logged in, exiting"
+        cleanup_and_exit 0
+    else
+        logMe "INFO: User $LOGGED_IN_USER is logged in"
+    fi
 }
 
 function create_log_directory ()
@@ -119,15 +129,21 @@ function create_log_directory ()
     # RETURN: None
 
 	# If the log directory doesn't exist - create it and set the permissions (using zsh parameter expansion to get directory)
-    if admin_user; then
-        LOG_DIR=${LOG_FILE%/*}
-        [[ ! -d "${LOG_DIR}" ]] && /bin/mkdir -p "${LOG_DIR}"
-        /bin/chmod 755 "${LOG_DIR}"
+    local LOG_DIR="${LOG_FILE%/*}"
 
-        # If the log file does not exist - create it and set the permissions
-        [[ ! -f "${LOG_FILE}" ]] && /usr/bin/touch "${LOG_FILE}"
-        /bin/chmod 644 "${LOG_FILE}"
+    admin_user || return 0
+
+    if [[ ! -d "$LOG_DIR" ]]; then
+        mkdir -p "$LOG_DIR" || {print -u2 "ERROR: Unable to create log directory: ${LOG_DIR}"; return 1; }
     fi
+    chmod 755 "$LOG_DIR" || {print -u2 "ERROR: Unable to set permissions on: ${LOG_DIR}"; return 1; }
+    # If the log file does not exist - create it and set the permissions
+    if [[ ! -f "$LOG_FILE" ]]; then
+        touch "$LOG_FILE" || {print -u2 "ERROR: Unable to create log file: ${LOG_FILE}"; return 1;}
+    fi
+
+    chmod 640 "$LOG_FILE" || {print -u2 "ERROR: Unable to secure log file: ${LOG_FILE}"; return 1;}
+    return 0
 }
 
 function logMe () 
@@ -141,88 +157,149 @@ function logMe ()
     # if the user is an admin, it will write to the logfile, otherwise it will just echo to the screen
     #
     # RETURN: None
-    echo "$(/bin/date '+%Y-%m-%d %H:%M:%S'): ${1}" | tee -a "${LOG_FILE}"
+    if admin_user; then
+        echo "$(/bin/date '+%Y-%m-%d %H:%M:%S'): ${1}" | /usr/bin/tee -a "${LOG_FILE}" >&2
+    else
+        echo "$(/bin/date '+%Y-%m-%d %H:%M:%S'): ${1}"
+    fi
 }
 
 function check_swift_dialog_install ()
 {
-    # Check to make sure that Swift Dialog is installed and functioning correctly
-    # Will install process if missing or corrupted
-    #
-    # RETURN: None
+    local SD_VERSION
 
-    logMe "Ensuring that swiftDialog version is installed..."
-    if [[ ! -x "${SW_DIALOG}" ]]; then
-        logMe "Swift Dialog is missing or corrupted - Installing from JAMF"
-        install_swift_dialog
+    logMe "Ensuring that SwiftDialog is installed..."
+
+    if [[ ! -x "$SW_DIALOG" ]]; then
+        logMe "SwiftDialog is missing. Attempting installation."
+
+        if ! install_swift_dialog || [[ ! -x "$SW_DIALOG" ]]; then
+            logMe "ERROR: SwiftDialog installation failed." >&2
+            return 1
+        fi
     fi
-    SD_VERSION=$( ${SW_DIALOG} --version) 
-    if ! is-at-least "${MIN_SD_REQUIRED_VERSION}" "${SD_VERSION}"; then
-        logMe "Swift Dialog is outdated - Installing version '${MIN_SD_REQUIRED_VERSION}' from JAMF..."
-        install_swift_dialog
-    else    
-        logMe "Swift Dialog is currently running: ${SD_VERSION}"
+
+    if ! SD_VERSION=$("$SW_DIALOG" --version 2>/dev/null); then
+        logMe "ERROR: Unable to determine SwiftDialog version." >&2
+        return 1
     fi
+
+    if [[ -z "$SD_VERSION" ]]; then
+        logMe "ERROR: SwiftDialog returned an empty version." >&2
+        return 1
+    fi
+
+    if ! is-at-least "$MIN_SD_REQUIRED_VERSION" "$SD_VERSION"; then
+        logMe "SwiftDialog ${SD_VERSION} is outdated. Attempting update."
+
+        if ! install_swift_dialog; then
+            logMe "ERROR: SwiftDialog update failed." >&2
+            return 1
+        fi
+
+        if ! SD_VERSION=$("$SW_DIALOG" --version 2>/dev/null); then
+            logMe "ERROR: Unable to read SwiftDialog version after update." >&2
+            return 1
+        fi
+
+        if ! is-at-least "$MIN_SD_REQUIRED_VERSION" "$SD_VERSION"; then
+            logMe "ERROR: SwiftDialog remains below the required version." >&2
+            return 1
+        fi
+    fi
+
+    logMe "SwiftDialog version ${SD_VERSION} is available."
+    return 0
 }
 
 function install_swift_dialog ()
 {
-    # Install Swift dialog From JAMF
-    # PARMS Expected: DIALOG_INSTALL_POLICY - policy trigger from JAMF
-    #
-    # RETURN: None
+    local jamf_exit=0
 
-	/usr/local/bin/jamf policy -event ${DIALOG_INSTALL_POLICY}
+    if [[ ! -x /usr/local/bin/jamf ]]; then
+        logMe "ERROR: Jamf binary not found. Cannot install SwiftDialog."
+        return 1
+    fi
+
+    /usr/local/bin/jamf policy -event "$DIALOG_INSTALL_POLICY"
+    jamf_exit=$?
+
+    if (( jamf_exit != 0 )); then
+        logMe "ERROR: Jamf policy failed while installing SwiftDialog. Exit code: ${jamf_exit}"
+        return 1
+    fi
+
+    if [[ ! -x "$SW_DIALOG" ]]; then
+        logMe "ERROR: SwiftDialog remains unavailable after the installation attempt."
+        return 1
+    fi
+
+    return 0
 }
 
 function check_support_files ()
 {
-    [[ ! -e "${SD_BANNER_IMAGE}" ]] && [[ "${SD_BANNER_IMAGE}" =~ \.(jpg|png|heic)$ ]] && /usr/local/bin/jamf policy -event ${SUPPORT_FILE_INSTALL_POLICY}
+    if [[ -f "$SD_BANNER_IMAGE" ]]; then
+        logMe "Banner image found: ${SD_BANNER_IMAGE}"
+    else
+        logMe "Banner image not found: ${SD_BANNER_IMAGE}"
+
+        if [[ -x /usr/local/bin/jamf ]]; then
+            logMe "Running support-file installation policy."
+
+            if ! /usr/local/bin/jamf policy -event "$SUPPORT_FILE_INSTALL_POLICY"; then
+                logMe "WARNING: Support-file installation policy failed."
+            fi
+        else
+            logMe "WARNING: The local Jamf binary is unavailable. The support-file installation policy cannot be run."
+        fi
+
+        if [[ -f "$SD_BANNER_IMAGE" ]]; then
+            logMe "Banner image successfully installed: ${SD_BANNER_IMAGE}"
+        else
+            logMe "WARNING: Banner image remains unavailable: ${SD_BANNER_IMAGE}"
+        fi
+    fi
+    return 0
 }
 
-function create_infobox_message()
+function make_temp_files ()
 {
-	################################
-	#
-	# Swift Dialog InfoBox message construct
-	#
-	################################
+    JSON_DIALOG_BLOB=$(/usr/bin/mktemp "/var/tmp/${SCRIPT_NAME}_json.XXXXX") || {
+        logMe "ERROR: Unable to create SwiftDialog JSON file."
+        return 1
+    }
 
-	SD_INFO_BOX_MSG="## System Info ##<br>"
-	SD_INFO_BOX_MSG+="${MAC_CPU}<br>"
-	SD_INFO_BOX_MSG+="{serialnumber}<br>"
-	SD_INFO_BOX_MSG+="${MAC_RAM} RAM<br>"
-	SD_INFO_BOX_MSG+="${FREE_DISK_SPACE}GB Available<br>"
-	SD_INFO_BOX_MSG+="${MACOS_NAME} ${MACOS_VERSION}<br>"
+    DIALOG_COMMAND_FILE=$(/usr/bin/mktemp "/var/tmp/${SCRIPT_NAME}_cmd.XXXXX") || {
+        logMe "ERROR: Unable to create SwiftDialog command file."
+        /bin/rm -f -- "$JSON_DIALOG_BLOB" 
+        JSON_DIALOG_BLOB=""
+        return 1
+    }
+
+    if ! /bin/chmod 644 "$JSON_DIALOG_BLOB" "$DIALOG_COMMAND_FILE"; then
+        logMe "ERROR: Unable to secure temporary SwiftDialog files."
+        /bin/rm -f -- "$JSON_DIALOG_BLOB" "$DIALOG_COMMAND_FILE"
+
+        JSON_DIALOG_BLOB=""
+        DIALOG_COMMAND_FILE=""
+        return 1
+    fi
+
+    return 0
 }
 
 function cleanup_and_exit ()
 {
-	[[ -f ${JSON_OPTIONS} ]] && /bin/rm -rf ${JSON_OPTIONS}
-	[[ -f ${TMP_FILE_STORAGE} ]] && /bin/rm -rf ${TMP_FILE_STORAGE}
-    [[ -f ${DIALOG_COMMAND_FILE} ]] && /bin/rm -rf ${DIALOG_COMMAND_FILE}
-	exit $1
-}
+    local exit_code="${1:-0}"
 
-function check_for_sudo ()
-{
+    trap - INT TERM
 
-	# Ensures that script is run as ROOT
-    if ! admin_user; then
-    	MainDialogBody=(
-        --message "In order for this script to function properly, it must be run as an admin user!"
-		--ontop
-		--icon computer
-		--overlayicon "$STOP_ICON"
-		--bannerimage "${SD_BANNER_IMAGE}"
-		--bannertitle "${SD_WINDOW_TITLE}"
-        --subtitle "${BANNER_SUBTITLE}"
-        --titlefont "shadow=1, offset=${BANNER_TEXT_PADDING}, color=${BANNER_TEXT_COLOR:l}"
-    	--button1text "OK"
-    )
-    	"${SW_DIALOG}" "${MainDialogBody[@]}" 2>/dev/null
-		cleanup_and_exit 1
-	fi
+    [[ -n "${JSON_DIALOG_BLOB:-}" ]] && /bin/rm -f -- "$JSON_DIALOG_BLOB"
+    [[ -n "${DIALOG_COMMAND_FILE:-}" ]] && /bin/rm -f -- "$DIALOG_COMMAND_FILE"
+    [[ -n "${DIALOG_COMMAND_FILE:-}" ]] && /bin/rm -rf -- "${DIALOG_COMMAND_FILE}.lock"
+
+    exit "$exit_code"
 }
 
 function construct_dialog_header_settings ()
@@ -237,13 +314,12 @@ function construct_dialog_header_settings ()
         "icon" : "'${SD_ICON_FILE}'",
         "message" : "'$1'",
         "bannerimage" : "'${SD_BANNER_IMAGE}'",
-        "infobox" : "'${SD_INFO_BOX_MSG}'",
         "overlayicon" : "'${SD_OVERLAY_ICON}'",
         "ontop" : "true",
         "bannertitle" : "'${SD_WINDOW_TITLE}'",
         "subtitle" : "'${BANNER_SUBTITLE}'",
         "titlefont" : "shadow=1, offset='${BANNER_TEXT_PADDING}', color='${BANNER_TEXT_COLOR:l}'",
-        "helpmessage" : "Please choose the printers you wish to remove from the dropdown menu.<br>For assistance, please contact the TSD.",
+        "helpmessage" : "Please choose the printer you wish to remove from the dropdown menu.<br>For assistance, please contact the TSD.",
         "button1text" : "OK",
         "button2text" : "Cancel",
         "moveable" : "true",
@@ -264,22 +340,41 @@ function create_listitem_list ()
     #        #3 - key to parse for list items
     #        $4 - string to parse for list items
     # EXPECTED: None
+    local message="$1"
+    local printerlist=""
+    local item=""
+    local icon_path=""
+    local lpstat1=""
+    local lpstat2=""
+    local printer_status=""
 
-    printerlist=""
-    construct_dialog_header_settings $1 > "${JSON_DIALOG_BLOB}"
+    construct_dialog_header_settings "$message" > "${JSON_DIALOG_BLOB}"
     create_listitem_message_body "" "" "" "" "" "first"
 
     for item in "${app_list[@]}"; do
         [[ -z "$item" ]] && continue
         icon_path=$(get_printer_icon "${item}") #Get the printer icon from the PPD file
-        results=$(lpstat -p | grep "$item" | grep "enabled" 2>/dev/null) #Check to see if the printer is enabled or not
-        [[ ! -z "$results" ]] && {lpstat1="success"; lpstat2="Idle"; }|| {lpstat1="error"; lpstat2="Paused"; }
+        if printer_status=$(/usr/bin/lpstat -p "$item" 2>/dev/null); then
+
+            if print -r -- "$printer_status" | /usr/bin/grep -Fq " disabled "; then
+                lpstat1="error"
+                lpstat2="Paused"
+            else
+                lpstat1="success"
+                lpstat2="Enabled"
+            fi
+
+        else
+            lpstat1="error"
+            lpstat2="Unknown"
+        fi
         create_listitem_message_body "$item" "" "$icon_path" "$lpstat2" "$lpstat1" ""
         printerlist+='"'$item'",'
     done
-    echo "]," >> "${JSON_DIALOG_BLOB}"
-    create_dropdown_message_body "Select Printers to Remove:" "${printerlist%,}" "first"
-    echo "]}" >> "${JSON_DIALOG_BLOB}"
+
+    print -r -- "]," >> "${JSON_DIALOG_BLOB}"
+    create_dropdown_message_body "Select Printer to Remove:" "${printerlist%,}" "first"
+    print -r -- "]}" >> "${JSON_DIALOG_BLOB}"
 }
 
 function create_listitem_message_body ()
@@ -301,73 +396,7 @@ function create_listitem_message_body ()
     [[ ! -z $1 ]] && [[ ! -z $2 ]] && line+='{"title" : "'$1'", "subtitle" : "'$2'", "icon" : "'$3'", "status" : "'$5'", "statustext" : "'$4'"},'
     [[ ! -z $1 ]] && [[ -z $2 ]] && line+='{"title" : "'$1'", "icon" : "'$3'", "status" : "'$5'", "statustext" : "'$4'"},'
     [[ "$6:l" == "last" ]] && line+=']}'
-    echo $line >> ${JSON_DIALOG_BLOB}
-}
-
-function update_display_list ()
-{
-    # setopt -s nocasematch
-    # This function updates the Swift Dialog list display with easy to implement parameter passing...
-    # The Swift Dialog native structure is very strict with the command structure...this routine makes
-    # it easier to implement
-    #
-    # Param list
-    #
-    # $1 - Action to be done ("Create", "Add", "Change", "Clear", "Info", "Show", "Done", "Update")
-    # ${2} - Affected item (2nd field in JSON Blob listitem entry)
-    # ${3} - Icon status "wait, success, fail, error, pending or progress"
-    # ${4} - Status Text
-    # $5 - Progress Text (shown below progress bar)
-    # $6 - Progress amount
-            # increment - increments the progress by one
-            # reset - resets the progress bar to 0
-            # complete - maxes out the progress bar
-            # If an integer value is sent, this will move the progress bar to that value of steps
-    # the GLOB :l converts any inconing parameter into lowercase
-    
-    case "${1:l}" in
- 
-        "create" | "show" )
- 
-            # Display the Dialog prompt
-            DIALOG_RESULTS=$($SW_DIALOG --jsonfile "${JSON_DIALOG_BLOB}" --commandfile "${DIALOG_COMMAND_FILE}") #&
-            DIALOG_PROCESS=$! #Grab the process ID of the background process
-            ;;
-
-        "buttondisable" )
-
-            # disable button 1
-            /bin/echo "button1: disable" >> "${DIALOG_COMMAND_FILE}"
-            ;;
-
-        "buttonenable" )
-
-            # Enable button 1
-            /bin/echo "button1: enable" >> "${DIALOG_COMMAND_FILE}"
-            ;;
-
-        "update" | "change" )
-
-            #
-            # Increment the progress bar by ${2} amount
-            #
-
-            # change the list item status and increment the progress bar
-            /bin/echo "listitem: title: ${3}, status: ${5}, statustext: ${4}" >> "${DIALOG_COMMAND_FILE}"
-            /bin/echo "progress: ${6}" >> "${DIALOG_COMMAND_FILE}"
-
-            /bin/sleep .5
-            ;;
-  
-        "progress" )
-  
-            # Increment the progress bar by static amount ($6)
-            # Display the progress bar text ($5)
-            /bin/echo "progress: ${6}" >> "${DIALOG_COMMAND_FILE}"
-            /bin/echo "progresstext: ${5}" >> "${DIALOG_COMMAND_FILE}"
-            ;;
-  
-    esac
+    print -r -- $line >> ${JSON_DIALOG_BLOB}
 }
 
 function create_dropdown_message_body ()
@@ -387,8 +416,9 @@ function create_dropdown_message_body ()
     [[ "$3:l" == "first" ]] && line+=' "selectitems" : ['
     [[ ! -z $1 ]] && line+='{"title" : "'$1'", "values" : ['$2']},'
     [[ "$3:l" == "last" ]] && line+=']'
-    echo $line >> ${JSON_DIALOG_BLOB}
+    print -r -- $line >> ${JSON_DIALOG_BLOB}
 }
+
 ####################################################################################################
 #
 # Script Specific Functions
@@ -410,31 +440,45 @@ function read_in_printers ()
 
 function get_printer_icon ()
 {
-    # PURPOSE: Get the printer icon from the PPD file for a given printer
-    # RETURN: None
-    # EXPECTED: None
-    # PARMS: $1 - printer name
+    local printer_name="$1"
+    local ppd_file="/private/etc/cups/ppd/${printer_name}.ppd"
+    local icon_path=""
 
-    ppd_file="/private/etc/cups/ppd/$1.ppd"
-    icon_path=$(grep "*APPrinterIconPath:" "$ppd_file" | cut -d '"' -f 2)
-    [[ -z "$icon_path" ]] && icon_path="/System/Library/CoreServices/AddPrinter.app"
-    echo "$icon_path"
+    if [[ -r "$ppd_file" ]]; then
+        icon_path=$(/usr/bin/awk -F'"' '/^\*APPrinterIconPath:/ { print $2; exit }' "$ppd_file")
+    fi
+
+    [[ -n "$icon_path" && -e "$icon_path" ]] || icon_path="/System/Library/CoreServices/AddPrinter.app"
+    print -r -- "$icon_path"
 }
 
 function choose_printers ()
 {
-    # PURPOSE: Display the printer selection dialog and return the selected printers
-    # RETURN: None
+    # PURPOSE: Display the printer selection dialog and return the selected printer
+    # RETURN: Selected printer name on stdout, 1 if canceled/invalid
     # EXPECTED: None
     # PARMS: None
 
     local selectedPrinter=""
-    create_listitem_list "This utility will allow you to remove currently installed printers. Please select the printer(s) you wish to remove and click 'OK'."
-    DIALOG_RESULTS=$($SW_DIALOG --jsonfile "${JSON_DIALOG_BLOB}" --commandfile "${DIALOG_COMMAND_FILE}")
-    if [[ "$?" == "0" ]]; then
-        selectedPrinter=$(echo $DIALOG_RESULTS | plutil -extract "SelectedOption" 'raw' -)
-    fi
-    echo "${selectedPrinter}" 
+    local dialogExitCode=0
+
+    create_listitem_list "${SD_DIALOG_GREETING}, ${SD_FIRST_NAME}. Please choose the printer you wish to remove from the dropdown menu."
+
+    DIALOG_RESULTS=$("$SW_DIALOG" --jsonfile "${JSON_DIALOG_BLOB}" --commandfile "${DIALOG_COMMAND_FILE}")
+    dialogExitCode=$?
+
+    (( dialogExitCode != 0 )) && return 1
+    selectedPrinter=$(print -r -- "$DIALOG_RESULTS" | /usr/bin/plutil -extract "SelectedOption" raw - 2>/dev/null)
+    [[ -z "$selectedPrinter" ]] && return 1
+
+    print -r -- "$selectedPrinter"
+}
+
+function printer_exists ()
+{
+    local printer_name="$1"
+
+    /usr/bin/lpstat -p "$printer_name" >/dev/null 2>&1
 }
 
 function confirm_printer_removal ()
@@ -443,22 +487,28 @@ function confirm_printer_removal ()
     # RETURN: None
     # EXPECTED: None
     # PARMS: $1 - Printer name
+    local printer_name="$1"
+    local icon_path=""
+    local -a MainDialogBody
     
-    icon_path=$(get_printer_icon "${1}") #Get the printer icon from the PPD file
+    icon_path=$(get_printer_icon "${printer_name}") #Get the printer icon from the PPD file
 	MainDialogBody=(
-        --message "Please confirm that you want to remove the printer '$1'."
-        --titlefont shadow=1
+        --message "Please confirm that you want to remove the printer '$printer_name'."
         --ontop
         --icon "${icon_path}"
         --overlayicon warning
         --bannerimage "${SD_BANNER_IMAGE}"
         --bannertitle "${SD_WINDOW_TITLE}"
+        --titlefont "shadow=1, offset=${BANNER_TEXT_PADDING}, color=${BANNER_TEXT_COLOR:l}"
         --button1text "Confirm"
         --button2text "Cancel"
     )
 
-	temp=$("${SW_DIALOG}" "${MainDialogBody[@]}" 2>/dev/null)
-    [[ "$?" == "0" ]] && return 0 || return 1
+    if "$SW_DIALOG" "${MainDialogBody[@]}" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    return 1
 }
 
 ####################################################################################################
@@ -466,22 +516,53 @@ function confirm_printer_removal ()
 # Main Script
 #
 ####################################################################################################
+typeset -a app_list
+typeset selectedPrinter=""
+typeset selectionExitCode=0
+typeset JSON_DIALOG_BLOB=""
+typeset DIALOG_COMMAND_FILE=""
+
 autoload 'is-at-least'
 
-local -a app_list
-
-check_for_sudo
-create_log_directory
-check_swift_dialog_install
-check_support_files
+check_for_sudo || cleanup_and_exit 1
+create_log_directory || cleanup_and_exit 1
+check_logged_in_user
+check_swift_dialog_install || cleanup_and_exit 1
+check_support_files || cleanup_and_exit 1
+make_temp_files || cleanup_and_exit 1
 read_in_printers
+
+if (( ${#app_list[@]} == 0 )); then
+    logMe "INFO: No installed printers were found."
+    cleanup_and_exit 0
+fi
+
 selectedPrinter=$(choose_printers)
-[[ -z "$selectedPrinter" ]] && {logMe "No printer selected...exiting"; cleanup_and_exit 0; }
+selectionExitCode=$?
+
+if (( selectionExitCode != 0 )) || [[ -z "$selectedPrinter" ]]; then
+    logMe "No printer selected. The user canceled or SwiftDialog returned an invalid response."
+    cleanup_and_exit 0
+fi
+
 if confirm_printer_removal "$selectedPrinter"; then
-    logMe "User confirmed printer removal...removing printer '$selectedPrinter'"
-    lpadmin -x "$selectedPrinter"
-    [[ $? -eq 0 ]] && results="Successfully removed" || results="Failed to remove"
-    logMe "${results} printer '$selectedPrinter'"
+
+    logMe "User confirmed printer removal for '$selectedPrinter'"
+
+    if ! printer_exists "$selectedPrinter"; then
+        logMe "ERROR: Printer '$selectedPrinter' is no longer installed or is not a valid printer queue."
+        cleanup_and_exit 1
+    fi
+
+    logMe "Removing printer '$selectedPrinter'"
+
+    if /usr/sbin/lpadmin -x "$selectedPrinter"; then
+        logMe "Successfully removed printer '$selectedPrinter'"
+    else
+        logMe "ERROR: Failed to remove printer '$selectedPrinter'"
+        cleanup_and_exit 1
+    fi
+
 else
     logMe "User canceled printer removal...exiting"
 fi
