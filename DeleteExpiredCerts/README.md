@@ -22,7 +22,7 @@ A protected certificate may still be counted as expired, but it is not shown as 
 
 The script runs in **VERBOSE** mode by default. In Jamf Pro, use **Script Parameter 4** to select **SILENT** mode.
 
-![Jamf Pro script parameters](./DeleteExpiredCerts-Parameters.png)
+![Jamf Pro script parameters](DeleteExpiredCerts-Parameters.png)
 
 In VERBOSE mode, the user is shown the certificates that passed all safety checks and are eligible for removal.
 

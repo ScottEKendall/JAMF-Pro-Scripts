@@ -91,10 +91,13 @@ SUPPORT_FILE_INSTALL_POLICY="install_SymFiles"
 DIALOG_INSTALL_POLICY="install_SwiftDialog"
 
 
-# Certificates matching any protected subject or issuer pattern are never
-# eligible for automatic removal, even when expired.
+# PROTECTED_SUBJECT_PATTERNS:
+#   Protects certificates whose own subject matches a listed pattern.
 #
-# Matching is case-insensitive and uses the complete OpenSSL DN output.
+# PROTECTED_ISSUER_PATTERNS:
+#   Protects ALL certificates issued by an issuer matching a listed pattern.
+#   Use issuer entries carefully because they may protect an entire PKI
+#   certificate population.
 typeset -a PROTECTED_SUBJECT_PATTERNS=(
     # Apple / macOS
     "O=System Identity"
