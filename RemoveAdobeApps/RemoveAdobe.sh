@@ -697,12 +697,12 @@ function validate_script_parameters ()
 
     ADOBE_PROTECTED_YEAR="$ADOBE_CURRENT_YEAR"
 
-    logMe "Adobe current year: $ADOBE_CURRENT_YEAR"
-    logMe "Script method: $SCRIPT_METHOD"
-    logMe "Removal method: $REMOVAL_METHOD"
-    logMe "Allow current-year removal: $DELETE_CURRENT_YEAR"
-    logMe "Dry run: $ADOBE_DRY_RUN"
-    logMe "Protect latest installed version: $PROTECT_LATEST_INSTALLED"
+    logMe "INFO: Adobe current year: $ADOBE_CURRENT_YEAR"
+    logMe "INFO: Script method: $SCRIPT_METHOD"
+    logMe "INFO: Removal method: $REMOVAL_METHOD"
+    logMe "INFO: Allow current-year removal: $DELETE_CURRENT_YEAR"
+    logMe "INFO: Dry run: $ADOBE_DRY_RUN"
+    logMe "INFO: Protect latest installed version: $PROTECT_LATEST_INSTALLED"
 
     return 0
 }
