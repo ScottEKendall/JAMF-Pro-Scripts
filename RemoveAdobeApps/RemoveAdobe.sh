@@ -60,6 +60,16 @@
 #       Improved logging, error handling, and zsh compatibility.
 #       Removed obsolete removal functions, legacy cleanup routines,
 #       redundant variables, and duplicated application-processing logic.
+# 3.1   Added running-application detection to prevent removal of Adobe applications that are actively in use.
+#       Added installation-specific process detection to distinguish between multiple installed versions of the same Adobe product.
+#       Added automatic skipping of running applications without terminating their processes or interrupting the removal queue.
+#       Added separate return codes for successful, failed, skipped, and critical removal operations.
+#       Enhanced removal tracking with separate successful, skipped, and failed application counters.
+#       Updated SwiftDialog progress reporting to display skipped applications with a yellow warning indicator.
+#       Improved completion summaries to report verified removals, skipped applications, and failures independently.
+#       Preserved latest-installed-version protection and refreshed inventory validation before each removal.
+#       Improved logging for running-application detection, skipped removals, and final workflow results.
+#       Verified dry-run and live removal workflows, including post-removal inventory comparison and cleanup.
 #
 ######################################################################################################
 #
@@ -1909,6 +1919,81 @@ function parse_adobe_selection ()
 #
 ####################################################################################################
 
+function is_adobe_application_running()
+{
+    ####################################################################################################
+    #
+    # Function: is_adobe_application_running
+    #
+    # Description:
+    #   Determines whether processes are running from a specific
+    #   Adobe application installation.
+    #
+    #   Uses the resolved application directory rather than process
+    #   names, allowing different installed Adobe versions to be
+    #   distinguished.
+    #
+    # Parameters:
+    #   $1 = Absolute path to the Adobe application bundle.
+    #
+    # Returns:
+    #   0 = Application is running.
+    #   1 = Application is not running.
+    #   2 = Unable to reliably determine running state.
+    #
+    ####################################################################################################
+
+    local app_path="$1"
+    local app_directory
+    local process_pid
+    local process_path
+    local process_list
+    local executable_path
+
+    # Validate the application bundle.
+    if [[ -z "$app_path" ||
+          "$app_path" != /Applications/*/*.app ||
+          ! -d "$app_path" ||
+          -L "$app_path" ]]; then
+
+        logMe "ERROR: Invalid Adobe application path: $app_path"
+        return 2
+    fi
+
+    app_directory="${app_path:h}"
+
+    # Retrieve running process identifiers.
+    process_list=$(/bin/ps -axo pid= 2>/dev/null) || {
+        logMe "ERROR: Unable to retrieve running processes."
+        return 2
+    }
+
+    # Examine each process executable.
+    while IFS= read -r process_pid; do
+
+        [[ "$process_pid" =~ '^[0-9]+$' ]] || continue
+
+        # Obtain the executable path reported by ps.
+        process_path=$(/bin/ps -p "$process_pid" -o comm= 2>/dev/null)
+
+        [[ -n "$process_path" ]] || continue
+
+        # Only consider executables inside this Adobe installation.
+        if [[ "$process_path" == "$app_directory/"* ]]; then
+
+            logMe "INFO: Running Adobe application detected."
+            logMe "INFO: Application: $app_path"
+            logMe "INFO: Process PID: $process_pid"
+            logMe "INFO: Executable: $process_path"
+
+            return 0
+        fi
+
+    done <<< "$process_list"
+
+    return 1
+}
+
 function remove_adobe_application ()
 {
 
@@ -1946,6 +2031,8 @@ function remove_adobe_application ()
     local uninstall_exit
     local comparison_exit
     local latest_check_exit
+    local app_path
+    local running_check_exit
 
     logMe "Processing Adobe application: $app_name"
 
@@ -1987,6 +2074,46 @@ function remove_adobe_application ()
         return 1
     fi
 
+    # ------------------------------------------------------------------
+    # Detect running Adobe applications.
+    #
+    # Never uninstall an application while processes belonging to its
+    # installation directory are running.
+    # ------------------------------------------------------------------
+
+    app_path=$(print -r -- "$product_json" | jq -er '.path') || {
+        logMe "ERROR: Unable to determine Adobe application path."
+        return 1
+    }
+
+    is_adobe_application_running "$app_path"
+    running_check_exit=$?
+
+    case "$running_check_exit" in
+
+        0)
+            logMe "WARNING: Adobe application is currently running."
+            logMe "WARNING: Skipping removal: $app_name"
+            return 3
+            ;;
+
+        1)
+            logMe "INFO: Adobe application is not running."
+            logMe "INFO: Safe to continue eligibility checks."
+            ;;
+
+        2)
+            logMe "ERROR: Unable to determine Adobe application running state."
+            logMe "ERROR: Skipping removal for safety: $app_name"
+            return 1
+            ;;
+
+        *)
+            logMe "ERROR: Unexpected*running-app detection result."
+            return 1
+            ;;
+
+    esac
     # Dry-run mode never executes AdobeUninstaller removal.
     if [[ "$ADOBE_DRY_RUN" == "yes" ]]; then
 
@@ -2069,17 +2196,50 @@ function remove_adobe_application ()
 
 function execute_adobe_removal()
 {
+    ####################################################################################################
+    #
+    # Function: execute_adobe_removal
+    #
+    # Description:
+    #   Processes selected Adobe applications through the validated
+    #   removal engine.
+    #
+    #   Tracks successful, failed, and skipped applications separately.
+    #   Applications detected as running are skipped without interrupting
+    #   the remaining removal queue.
+    #
+    #   Critical failures immediately stop further processing.
+    #
+    # Removal return codes:
+    #   0 = Removal verified or dry-run validation passed.
+    #   1 = Application processing failed.
+    #   2 = Critical failure requiring immediate termination.
+    #   3 = Application skipped because it is running.
+    #
+    # Function returns:
+    #   0 = Workflow completed without failures.
+    #   1 = One or more application failures occurred.
+    #   2 = Critical failure terminated the workflow.
+    #
+    ####################################################################################################
+
     local app_name
     local total_apps
     local completed_apps=0
     local failed_apps=0
+    local skipped_apps=0
     local processed_apps=0
     local removal_exit
     local critical_failure=0
     local progress_percent
     local progress_status
+    local progress_text
 
     total_apps=${#ADOBE_SELECTED_APPS[@]}
+
+    # ------------------------------------------------------------------
+    # Verify applications are queued.
+    # ------------------------------------------------------------------
 
     if (( total_apps == 0 )); then
         logMe "INFO: No Adobe applications queued for removal."
@@ -2089,7 +2249,10 @@ function execute_adobe_removal()
     logMe "Starting Adobe removal workflow."
     logMe "Applications queued: $total_apps"
 
-    # Start progress reporting for interactive mode.
+    # ------------------------------------------------------------------
+    # Initialize SwiftDialog progress reporting.
+    # ------------------------------------------------------------------
+
     if [[ "$SCRIPT_METHOD" == "prompt" ]]; then
 
         if ! start_adobe_progress; then
@@ -2099,23 +2262,33 @@ function execute_adobe_removal()
 
     fi
 
+    # ------------------------------------------------------------------
+    # Process each selected Adobe application.
+    # ------------------------------------------------------------------
+
     for app_name in "${ADOBE_SELECTED_APPS[@]}"; do
 
         logMe "Processing $app_name"
 
-        # Update the current application.
-        update_display_list "change" "$app_name" "wait" "Processing..." || true
+        # Update the current application status.
+        update_display_list \
+            "change" "$app_name" "wait" "Processing..." || true
 
-        # Execute the existing validated removal engine.
+        # Execute the validated removal engine.
         remove_adobe_application "$app_name"
-
         removal_exit=$?
-        ((processed_apps++))
+
+        (( ++processed_apps ))
+
+        # --------------------------------------------------------------
+        # Evaluate removal result.
+        # --------------------------------------------------------------
 
         case "$removal_exit" in
 
             0)
-                ((completed_apps++))
+                # Successful removal or dry-run validation.
+                (( ++completed_apps ))
 
                 if [[ "$ADOBE_DRY_RUN" == "yes" ]]; then
                     progress_status="Validated"
@@ -2123,12 +2296,15 @@ function execute_adobe_removal()
                     progress_status="Removed"
                 fi
 
+                logMe "SUCCESS: $app_name"
+
                 update_display_list \
                     "change" "$app_name" "success" "$progress_status" || true
                 ;;
 
             1)
-                ((failed_apps++))
+                # Noncritical application failure.
+                (( ++failed_apps ))
 
                 logMe "ERROR: Failed to process $app_name"
 
@@ -2137,7 +2313,9 @@ function execute_adobe_removal()
                 ;;
 
             2)
-                ((failed_apps++))
+                # Critical failure. Stop remaining removals.
+                (( ++failed_apps ))
+
                 critical_failure=1
 
                 logMe "CRITICAL: Unable to safely process $app_name"
@@ -2147,8 +2325,20 @@ function execute_adobe_removal()
                     "change" "$app_name" "error" "Critical failure" || true
                 ;;
 
+            3)
+                # Application is running. Skip without counting failure.
+                (( ++skipped_apps ))
+
+                logMe "SKIPPED: $app_name"
+                logMe "SKIPPED: Application is currently running."
+
+                update_display_list "change" "$app_name" "error" "Skipped: Application Running" || true
+                ;;
+
             *)
-                ((failed_apps++))
+                # Unexpected return code is treated as critical.
+                (( ++failed_apps ))
+
                 critical_failure=1
 
                 logMe "CRITICAL: Unexpected removal return code: $removal_exit"
@@ -2160,30 +2350,62 @@ function execute_adobe_removal()
 
         esac
 
+        # --------------------------------------------------------------
         # Update overall progress.
-        progress_percent=$((100 * processed_apps / total_apps))
-        update_display_list "progress" "" "" "" "Processed ${processed_apps} of ${total_apps} applications" "$progress_percent" || true
+        # --------------------------------------------------------------
 
+        progress_percent=$((100 * processed_apps / total_apps))
+
+        progress_text="Processed ${processed_apps} of ${total_apps} applications"
+
+        update_display_list \
+            "progress" "" "" "" "$progress_text" "$progress_percent" || true
+
+        # --------------------------------------------------------------
         # Stop immediately after a critical failure.
+        # --------------------------------------------------------------
+
         if (( critical_failure != 0 )); then
             break
         fi
 
     done
 
+    # ------------------------------------------------------------------
+    # Preserve workflow results.
+    # ------------------------------------------------------------------
+
     ADOBE_REMOVAL_FAILURES=$failed_apps
+    ADOBE_REMOVAL_SKIPPED=$skipped_apps
 
     logMe "Adobe removal workflow completed."
     logMe "Successful: $completed_apps"
+    logMe "Skipped: $skipped_apps"
     logMe "Failed: $failed_apps"
 
-    # Complete the progress dialog.
+    # ------------------------------------------------------------------
+    # Report incomplete processing after critical failure.
+    # ------------------------------------------------------------------
+
     if (( critical_failure != 0 )); then
+
         logMe "CRITICAL: ${processed_apps} of ${total_apps} applications processed."
         logMe "CRITICAL: Remaining applications were not attempted."
+
     fi
 
-    finish_adobe_progress "$completed_apps" "$failed_apps" || true
+    # ------------------------------------------------------------------
+    # Complete SwiftDialog progress reporting.
+    # ------------------------------------------------------------------
+
+    finish_adobe_progress \
+        "$completed_apps" \
+        "$failed_apps" \
+        "$skipped_apps" || true
+
+    # ------------------------------------------------------------------
+    # Return overall workflow result.
+    # ------------------------------------------------------------------
 
     if (( critical_failure != 0 )); then
         logMe "CRITICAL: Adobe removal workflow terminated early."
@@ -2724,23 +2946,64 @@ function start_adobe_progress ()
 
 function finish_adobe_progress()
 {
-    local completed="$1"
-    local failed="$2"
+    ####################################################################################################
+    #
+    # Function: finish_adobe_progress
+    #
+    # Description:
+    #   Completes SwiftDialog progress reporting with separate counts
+    #   for successful, failed, and skipped applications.
+    #
+    # Parameters:
+    #   $1 = Completed applications.
+    #   $2 = Failed applications.
+    #   $3 = Skipped applications.
+    #
+    ####################################################################################################
+
+    local completed="${1:-0}"
+    local failed="${2:-0}"
+    local skipped="${3:-0}"
     local final_message
 
+    # Silent mode does not use SwiftDialog.
     [[ "$SCRIPT_METHOD" == "prompt" ]] || return 0
+
+    # Progress dialog must be active.
     [[ "$ADOBE_PROGRESS_ACTIVE" == "yes" ]] || return 0
+
+    # ------------------------------------------------------------------
+    # Construct the final progress message.
+    # ------------------------------------------------------------------
+
     if [[ "$ADOBE_DRY_RUN" == "yes" ]]; then
-        final_message="Validation complete. Passed: ${completed}. Failed: ${failed}."
+
+        final_message="Validation complete. "
+        final_message+="Passed: ${completed}. "
+        final_message+="Skipped: ${skipped}. "
+        final_message+="Failed: ${failed}."
+
     else
-        final_message="Removal complete. Verified: ${completed}. Failed: ${failed}."
+
+        final_message="Removal complete. "
+        final_message+="Verified: ${completed}. "
+        final_message+="Skipped: ${skipped}. "
+        final_message+="Failed: ${failed}."
+
     fi
 
-    update_display_list "done" "" "" "" "$final_message" 100 || return 1
+    # ------------------------------------------------------------------
+    # Complete the progress dialog.
+    # ------------------------------------------------------------------
+
+    update_display_list \
+        "done" "" "" "" "$final_message" 100 || return 1
+
     logMe "Adobe progress dialog completed."
 
     return 0
 }
+
 ####################################################################################################
 #
 # Signal Handling
@@ -2780,6 +3043,7 @@ typeset -g ADOBE_PROTECTED_YEAR=""
 typeset -g ADOBE_UNINSTALLER_INVENTORY=""
 typeset -g ADOBE_PRODUCT_CATALOG='[]'
 typeset -g ADOBE_REMOVAL_FAILURES=0
+typeset -g ADOBE_REMOVAL_SKIPPED=0
 typeset -g ADOBE_LOCK_DIR="/var/run/RemoveAdobe.lock"
 typeset -g ADOBE_LOCK_TOKEN=""
 typeset -g ADOBE_LOCK_ACQUIRED="no"

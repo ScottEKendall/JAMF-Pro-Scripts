@@ -114,6 +114,20 @@ Inventory verification confirms Adobe's product registration changes, **not ever
 
 ## Release notes
 
+Version History
+
+### Version 3.1.0 | December 3, 2026
+
+- Added running Adobe application detection using installation-specific executable paths.
+- Added safeguards to prevent uninstalling actively running Adobe applications.
+- Added version-aware process detection to distinguish multiple installed releases.
+- Added running-state validation before AdobeUninstaller execution.
+- Added conservative failure handling when running-state detection is inconclusive.
+- Added support for reporting skipped applications separately from uninstall failures.
+- Improved logging for running-application detection and skipped removals.
+- Preserved latest-installed-version protection and existing inventory validation safeguards.
+- Improved safety for silent and unattended Adobe application removal.
+
 ### Version 3.0 | December 3, 2026
 
 **Major update: inventory-driven Adobe application discovery and safer removal**
@@ -183,3 +197,13 @@ Version 3.0 redesigns product discovery, eligibility evaluation, and removal aro
 | 2.0 | Updated SD Version requirements to 3.1.0
 ||       Added ability to set subtitle, color, and padding from defaults file
 | 3.0 | Dynamic AdobeUninstaller JSON catalog; multi-bundle resolution; SAP-code, family-version, and release-year safeguards; dry-run mode; unified Prompt/Silent processing; before/after inventory verification; critical queue abort and nonzero exit propagation; JSON-safe SwiftDialog progress; secure temporary files and single-instance locking. |
+| 3.1 | Added running-application detection to prevent removal of Adobe applications that are actively in use.
+||       Added installation-specific process detection to distinguish between multiple installed versions of the same Adobe product.
+||      Added automatic skipping of running applications without terminating their processes or interrupting the removal queue.
+||      Added separate return codes for successful, failed, skipped, and critical removal operations.
+||      Enhanced removal tracking with separate successful, skipped, and failed application counters.
+||      Updated SwiftDialog progress reporting to display skipped applications with a yellow warning indicator.
+||      Improved completion summaries to report verified removals, skipped applications, and failures independently.
+||      Preserved latest-installed-version protection and refreshed inventory validation before each removal.
+||      Improved logging for running-application detection, skipped removals, and final workflow results.
+||      Verified dry-run and live removal workflows, including post-removal inventory comparison and cleanup.
