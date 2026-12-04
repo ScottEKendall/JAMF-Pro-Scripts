@@ -97,6 +97,8 @@ SD_DIALOG_GREETING=$((){print Good ${argv[2+($1>11)+($1>18)]}} ${(%):-%D{%H}} mo
 ###################################################
 #
 # App Specific variables (Feel free to change these)
+# Please see my wiki page for more information on how to use these variables and what they do.
+# https://github.com/ScottEKendall/JAMF-Pro-Scripts/wiki/Defaults-Configuration-File-Details-&-Examples
 #
 ###################################################
    
