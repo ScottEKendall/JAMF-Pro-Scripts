@@ -64,19 +64,19 @@ The first three empty arguments correspond to Jamf's reserved parameters 1 throu
 **Interactive dry run:**
 
 ```zsh
-sudo ./RemoveAdobeAlt.sh "" "" "" "2027" "Prompt" "All" "No" "Yes" "Yes"
+sudo ./RemoveAdobe.sh "" "" "" "2027" "Prompt" "All" "No" "Yes" "Yes"
 ```
 
 **Silent dry run:**
 
 ```zsh
-sudo ./RemoveAdobeAlt.sh "" "" "" "2027" "Silent" "All" "No" "Yes" "Yes"
+sudo ./RemoveAdobe.sh "" "" "" "2027" "Silent" "All" "No" "Yes" "Yes"
 ```
 
 **Silent live removal:**
 
 ```zsh
-sudo ./RemoveAdobeAlt.sh "" "" "" "2027" "Silent" "All" "No" "No" "Yes"
+sudo ./RemoveAdobe.sh "" "" "" "2027" "Silent" "All" "No" "No" "Yes"
 ```
 
 Adjust the year to your organization's release policy. Replace `RemoveAdobe.sh` with your deployed script filename as appropriate.
