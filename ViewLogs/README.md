@@ -25,8 +25,6 @@ ViewLogs makes it easier to inspect a selected portion of a macOS log without op
 
 ![ViewLogs email workflow](./ViewLogs_Email.png)
 
-> The existing screenshots are retained. Consider updating `ViewLogs_Email.png` to show the new **Include Log As** dropdown and Outlook attachment option.
-
 ## How it works
 
 1. Launch ViewLogs from a Jamf Pro policy or an authorized local invocation.
@@ -36,8 +34,6 @@ ViewLogs makes it easier to inspect a selected portion of a macOS log without op
    - **Inline HTML (default):** Adds the selected entries to a styled, monospaced section of the email body. Best for shorter logs.
    - **File Attachment:** Adds the selected entries as a `.log` file and keeps a concise diagnostic summary in the email body. Best for longer logs or when a text file is preferable.
 5. Review the generated Outlook message, including the recipient and any sensitive log content, before choosing whether to send it.
-
-**Cancel** or **Escape** closes the relevant dialog without creating an email. ViewLogs does not send messages automatically.
 
 ## Email options and limits
 
