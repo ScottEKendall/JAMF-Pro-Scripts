@@ -93,6 +93,7 @@ API-driven administration, backup, reporting, search, and device-management util
 - [JAMF Retrieve FileVault](./JAMFRetrieveFV)
 - [JAMF Static Group Utility](./JAMFStaticGroupUtility)
 - [JAMF System Utilities](./JAMFSystemUtilities)
+- [JAMF Blueprint Deployments](./JAMFBlueprintDeployments/)
 
 </td>
 <td width="33%" valign="top">
