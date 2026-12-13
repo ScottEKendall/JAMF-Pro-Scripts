@@ -184,6 +184,7 @@ A few of the larger utilities in the repository:
 
 | Project | What it does |
 | --- | --- |
+| [JAMF Blueprints Deployment](./JAMFBlueprintDeployments/) | Display Blueprint deployments and historical reporting |
 | [JAMF Get DDM Info](./JAMFGetDDMInfo) | Investigates Declarative Device Management status, Blueprint information, software updates, and device-reported DDM data. |
 | [JAMF Static Group Utility](./JAMFStaticGroupUtility) | View and modify static group membership, including bulk and migration-style operations. |
 | [JAMF Retrieve Expiration Dates](./JAMFRetrieveExpireDates) | Audits expiration dates for Jamf Pro certificates, tokens, invitations, and related services. |
