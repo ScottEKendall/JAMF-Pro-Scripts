@@ -9,7 +9,7 @@ unsetopt XTRACE
 # by: Scott Kendall
 #
 # Written: 01/03/2023
-# Last updated: 11/06/2026
+# Last updated: 12/14/2026
 #
 # Script Purpose: Retrieve the DDM info for Jamf devices
 #
@@ -92,6 +92,13 @@ unsetopt XTRACE
 #       Improved SwiftDialog list, dropdown, progress, and result handling
 #       Added safer temporary files, locking, cleanup, and startup validation
 #       Improved logging and error handling throughout
+# 1.2 - Added optional Jamf Platform API integration for Blueprint discovery
+#       Added separate Platform API OAuth authentication and credentials
+#       Added automatic Blueprint cross-reference generation at startup
+#       Added paginated Blueprint retrieval with JSON and inventory validation
+#       Added atomic cross-reference file updates with failure protection
+#       Added Blueprint selection dropdown using friendly names and UUIDs
+#       Improved SwiftDialog Blueprint selection and cross-reference management
 #
 ######################################################################################################
 #
@@ -102,7 +109,7 @@ unsetopt XTRACE
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 MAIN_PID=$$
 SCRIPT_NAME="GetDDMInfo"
-SCRIPT_VERSION="1.1"
+SCRIPT_VERSION="1.2"
 
 FREE_DISK_SPACE=$(($( /usr/sbin/diskutil info / | grep "Free Space" | awk '{print $6}' | cut -c 2- ) / 1024 / 1024 / 1024 ))
 MACOS_NAME=$(sw_vers -productName)
@@ -170,6 +177,15 @@ JAMF_PARAMETER_USER="${3:-}"    #If run from JAMF, this will be the logged in us
 CLIENT_ID="${4:-}"              #Client ID for JAMF API authentication (if using Client ID/Secret)
 CLIENT_SECRET="${5:-}"          #Client Secret for JAMF API authentication (if using Client ID/Secret)
 JAMF_SERVER="${6:-}"            #Override the JAMF server URL if needed (if not passed, will use the defaults file or the local JAMF binary to determine the server URL)
+# Jamf Platform API configuration
+PLATFORM_REGION="${JAMF_REGION:-${7:-us}}"
+PLATFORM_ENVIRONMENT_ID="${JAMF_ENVIRONMENT_ID:-${8:-}}"
+PLATFORM_CLIENT_ID="${JAMF_PLATFORM_CLIENT_ID:-${9:-}}"
+PLATFORM_CLIENT_SECRET="${JAMF_PLATFORM_CLIENT_SECRET:-${10:-}}"
+
+PLATFORM_BASE_URL="https://${PLATFORM_REGION}.api.jamfcloud.com"
+
+typeset -g platform_api_token=""
 
 # Determine which Jamf API authentication method is being used.
 CLIENT_ID_REGEX='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
@@ -1096,6 +1112,62 @@ function Jamf_get_access_token ()
     }
 }
 
+function Jamf_get_platform_access_token ()
+{
+    local responseFile
+    local http_status
+    local curl_status
+    local -a curlArgs
+
+    [[ -n "$PLATFORM_CLIENT_ID" &&
+       -n "$PLATFORM_CLIENT_SECRET" ]] || {
+        logMe "ERROR: Missing Platform API credentials."
+        return 1
+    }
+
+    responseFile=$(mktemp "/var/tmp/${SCRIPT_NAME}.platform.XXXXX") || return 1
+
+    chmod 600 "$responseFile" || {
+        rm -f "$responseFile"
+        return 1
+    }
+
+
+    Jamf_build_curl_args "$responseFile"
+    curlArgs=("${CURL_ARGS[@]}")
+
+    curlArgs+=(
+        --write-out '%{http_code}'
+        --request POST
+        --header "Content-Type: application/x-www-form-urlencoded"
+        --data-urlencode "grant_type=client_credentials"
+        --data-urlencode "client_id=${PLATFORM_CLIENT_ID}"
+        --data-urlencode "client_secret=${PLATFORM_CLIENT_SECRET}"
+    )
+
+    http_status=$(/usr/bin/curl "${curlArgs[@]}" "${PLATFORM_BASE_URL}/auth/token")
+
+    curl_status=$?
+
+    if (( curl_status != 0 )) || [[ "$http_status" != "200" ]]; then
+        logMe "ERROR: Platform authentication failed. HTTP ${http_status}"
+        rm -f "$responseFile"
+        return 1
+    fi
+
+    platform_api_token=$(/usr/bin/jq -er '.access_token | strings | select(length > 0)' "$responseFile")
+    local result=$?
+    rm -f "$responseFile"
+
+    if (( result != 0 )); then
+        logMe "ERROR: Invalid Platform API token response."
+        return 1
+    fi
+
+    logMe "SUCCESS: Platform API authentication completed."
+    return 0
+}
+
 function Jamf_invalidate_token ()
 {
     local returnval
@@ -1921,6 +1993,205 @@ function Jamf_which_self_service ()
     printf '%s\n' "$retval"
 }
 
+function Jamf_populate_blueprint_crossref ()
+{
+    local endpoint="/blueprints/v1/blueprints"
+    local page=0
+    local page_size=100
+    local total=0
+    local retrieved=0
+    local page_count=0
+    local http_status
+    local curl_status
+    local responseFile
+    local outputFile
+    local csv_data
+
+    [[ "$PLATFORM_REGION" == (us|eu|apac) ]] || {
+        logMe "ERROR: Invalid Platform API region."
+        return 1
+    }
+
+    [[ -n "$PLATFORM_ENVIRONMENT_ID" ]] || {
+        logMe "ERROR: Missing Platform environment ID."
+        return 1
+    }
+
+    Jamf_get_platform_access_token || return 1
+
+    responseFile=$(mktemp "/var/tmp/${SCRIPT_NAME}.bpresponse.XXXXX") || return 1
+    outputFile=$(mktemp "/var/tmp/${SCRIPT_NAME}.bpcrossref.XXXXX") || {
+        rm -f "$responseFile"
+        return 1
+    }
+
+    chmod 600 "$responseFile" "$outputFile" || {
+        rm -f "$responseFile" "$outputFile"
+        return 1
+    }
+
+    while true; do
+
+        local -a curlArgs
+
+        Jamf_build_curl_args "$responseFile"
+        curlArgs=("${CURL_ARGS[@]}")
+
+        curlArgs+=(
+            --write-out '%{http_code}'
+            --request GET
+            --header "Authorization: Bearer ${platform_api_token}"
+            --header "X-Environment-Id: ${PLATFORM_ENVIRONMENT_ID}"
+            --header "Accept: application/json"
+        )
+
+        http_status=$(/usr/bin/curl "${curlArgs[@]}" "${PLATFORM_BASE_URL}${endpoint}?page=${page}&page-size=${page_size}")
+        curl_status=$?
+
+        if (( curl_status != 0 )) || [[ "$http_status" != "200" ]]; then
+            logMe "ERROR: Blueprint retrieval failed. HTTP ${http_status}"
+            rm -f "$responseFile" "$outputFile"
+            platform_api_token=""
+            return 1
+        fi
+
+        # Validate the complete page before processing.
+        if ! /usr/bin/jq -e '
+            (.results | type == "array") and
+            (.totalCount | type == "number") and
+            (.totalCount >= 0) and
+            (.totalCount == (.totalCount | floor)) and
+            all(.results[];
+                (.id | type == "string" and length > 0) and
+                (.name | type == "string" and length > 0) and
+                (.name | contains("\n") | not) and
+                (.name | contains("\r") | not)
+            )
+        ' "$responseFile" >/dev/null 2>&1; then
+
+            logMe "ERROR: Invalid Blueprint response structure."
+            rm -f "$responseFile" "$outputFile"
+            platform_api_token=""
+            return 1
+        fi
+
+        local reported_total
+        reported_total=$(/usr/bin/jq -r '.totalCount' "$responseFile")
+
+        if (( page == 0 )); then
+            total=$reported_total
+        elif (( reported_total != total )); then
+            logMe "ERROR: Blueprint inventory changed during pagination."
+            rm -f "$responseFile" "$outputFile"
+            platform_api_token=""
+            return 1
+        fi
+
+        page_count=$(/usr/bin/jq -r '.results | length' "$responseFile")
+
+        if (( page_count == 0 && retrieved < total )); then
+            logMe "ERROR: Blueprint pagination ended prematurely."
+            rm -f "$responseFile" "$outputFile"
+            platform_api_token=""
+            return 1
+        fi
+
+        # Preserve the existing UUID,name cross-reference format.
+        if ! /usr/bin/jq -r '.results[] | "\(.id),\(.name)"' "$responseFile" >> "$outputFile"; then
+            logMe "ERROR: Unable to generate Blueprint mappings."
+            rm -f "$responseFile" "$outputFile"
+            platform_api_token=""
+            return 1
+        fi
+
+        (( retrieved += page_count ))
+
+        logMe "INFO: Retrieved ${retrieved}/${total} Blueprints."
+        (( retrieved >= total )) && break
+        (( page++ ))
+    done
+
+    # Verify the expected number of unique Blueprint IDs.
+    local unique_count
+    unique_count=$(/usr/bin/awk -F, '{print $1}' "$outputFile" |
+        /usr/bin/sort -u |
+        /usr/bin/wc -l)
+
+    if (( retrieved != total || unique_count != total || total == 0 )); then
+        logMe "ERROR: Blueprint inventory validation failed."
+        rm -f "$responseFile" "$outputFile"
+        platform_api_token=""
+        return 1
+    fi
+
+    csv_data=$(cat "$outputFile")
+    rm -f "$responseFile" "$outputFile"
+    platform_api_token=""
+
+    logMe "SUCCESS: Retrieved ${total} Blueprint mappings."
+
+    printf '%s\n' "$csv_data"
+    return 0
+}
+
+function Jamf_refresh_blueprint_crossref ()
+{
+    local crossref_data
+    local temp_file
+
+    # Platform API is optional.
+    if [[ -z "$PLATFORM_CLIENT_ID" ||
+          -z "$PLATFORM_CLIENT_SECRET" ||
+          -z "$PLATFORM_ENVIRONMENT_ID" ]]; then
+
+        logMe "INFO: Platform API not configured. Skipping automatic Blueprint refresh."
+        return 0
+    fi
+
+    logMe "INFO: Automatically refreshing Blueprint cross-reference."
+
+    # Retrieve the complete Blueprint inventory.
+    if ! crossref_data=$(Jamf_populate_blueprint_crossref); then
+        logMe "WARNING: Unable to refresh Blueprint cross-reference. Existing file preserved."
+        return 0
+    fi
+
+    # Never replace an existing file with empty results.
+    if [[ -z "$crossref_data" ]]; then
+        logMe "WARNING: Blueprint API returned no mappings. Existing file preserved."
+        return 0
+    fi
+
+    # Create a temporary file alongside the destination.
+    temp_file=$(mktemp "${DDM_CROSS_REF_FILE}.XXXXXX") || {
+        logMe "ERROR: Unable to create temporary cross-reference file."
+        return 1
+    }
+
+    # Write the retrieved mappings.
+    if ! printf '%s\n' "$crossref_data" > "$temp_file"; then
+        rm -f "$temp_file"
+        logMe "ERROR: Unable to write temporary cross-reference file."
+        return 1
+    fi
+
+    # Secure ownership and permissions.
+    if ! /usr/sbin/chown "$USER_UID" "$temp_file" || ! chmod 600 "$temp_file"; then
+        rm -f "$temp_file"
+        logMe "ERROR: Unable to secure cross-reference file."
+        return 1
+    fi
+
+    # Atomically replace the existing file.
+    if ! mv -f "$temp_file" "$DDM_CROSS_REF_FILE"; then
+        rm -f "$temp_file"
+        logMe "ERROR: Unable to update cross-reference file."
+        return 1
+    fi
+    logMe "SUCCESS: Blueprint cross-reference automatically updated."
+    return 0
+}
+
 ###########################
 #
 # Application functions
@@ -1952,7 +2223,7 @@ function welcomemsg ()
         --infotext "$jamfpro_url"
         --message "$message"
         --messagefont name=Arial,size=17
-        --selecttitle "DDM Action (Read / Sync):",radio --selectvalues "Scan Blueprint ID, View Single System, Scan Smart/Static Group, Force Sync Single System, Populate Cross Reference File"
+        --selecttitle "DDM Action (Read / Sync):",radio --selectvalues "Scan Blueprint ID, View Single System, Scan Smart/Static Group, Force Sync Single System, Manage Cross Reference File"
         --helpmessage "$helpmessage"
         --helpimage "qr="$helpmessageurl
         --button1text "Continue"
@@ -2236,15 +2507,38 @@ function reset_result_count ()
 
 function welcomemsg_crossreference ()
 {
-    DDMCrossRef=$(read_crossref_file)
+    local DDMCrossRef
+    local APIcrossref
+    local message
+    local retval
+    local buttonpress
 
-    message="**Populate Cross Reference File**<br><br>Jamf does not support viewing of Blueprints by Name. Follow the below instructions to create a cross reference file"
-    message+=" that will display the name of the Blueprint with the ID:<br><br>"
-    message+="1.  Enter just the blueprint ID and the name of your blueprint separated by a comma<br>"
-    message+="    _ex: 8bb536f0-140a-44e5-8e88-fe88523e9742,OS | Sequoia | Minor | Update_<br>"
-    message+="2.  Make sure to put a return at the end of each line.<br>"
-    message+="3.  The file will be saved here: **$DDM_CROSS_REF_FILE**<br>"
-    message+="4.  The Blueprint Name will be included when possible in tasks & reports.<br>"
+    logMe "INFO: Preparing Blueprint cross-reference editor"
+
+    # Retrieve Blueprint IDs and names from Jamf Platform API.
+    if APIcrossref=$(Jamf_populate_blueprint_crossref); then
+
+        DDMCrossRef="$APIcrossref"
+
+        logMe "INFO: Blueprint cross-reference populated from Jamf API"
+
+        message="**Populate Cross Reference File**<br><br>"
+        message+="Blueprint IDs and names have been automatically retrieved from the Jamf Platform API.<br><br>"
+        message+="Review the entries below before saving. You can manually edit the Blueprint names if necessary.<br><br>"
+        message+="**Cross-reference file:** ${DDM_CROSS_REF_FILE}<br><br>"
+
+    else
+
+        logMe "WARNING: Platform API retrieval failed. Loading existing cross-reference file."
+
+        DDMCrossRef=$(read_crossref_file)
+
+        message="**Populate Cross Reference File**<br><br>"
+        message+="Unable to retrieve Blueprints from the Jamf Platform API.<br><br>"
+        message+="Existing cross-reference mappings have been loaded instead.<br><br>"
+        message+="**Cross-reference file:** ${DDM_CROSS_REF_FILE}<br><br>"
+
+    fi
     MainDialogBody=(
         --bannerimage "${SD_BANNER_IMAGE}"
         --bannertitle "${SD_WINDOW_TITLE}"
@@ -2258,16 +2552,25 @@ function welcomemsg_crossreference ()
         --message "$message"
         --messagefont name=Arial,size=17
         --textfield "DDM Cross Reference,editor",value="$DDMCrossRef",name=crossref
-        --button1text "Continue"
+        --button1text "Save"
         --button2text "Cancel"
-        --width 950
-        --height 720
-        --moveable
+        --width 970
+        --height 850
+        --resizable
     )
-    retval=$("$SW_DIALOG" "${MainDialogBody[@]}" 2>/dev/null )
-    buttonpress=$?
-    [[ $buttonpress -eq 0 ]] && write_crossref_file "$retval"
 
+    retval=$("$SW_DIALOG" "${MainDialogBody[@]}" 2>/dev/null)
+    buttonpress=$?
+
+    if (( buttonpress == 0 )); then
+
+        write_crossref_file "$retval"
+
+    else
+
+        logMe "INFO: Cross-reference update canceled"
+
+    fi
 }
 
 function read_crossref_file ()
@@ -2328,7 +2631,8 @@ function crossref_lookup ()
 
         uuid=${line%%,*}
         rest=${line#*,}
-        name=${rest%%,*}   # keep only field 2; ignore extra columns
+        #name=${rest%%,*}   # keep only field 2; ignore extra columns
+        name="$rest"
 
         # trim leading/trailing whitespace
         uuid=${uuid##[[:space:]]#}; uuid=${uuid%%[[:space:]]#}
@@ -2366,10 +2670,76 @@ function array_contains ()
     return 1
 }
 
+function build_blueprint_dropdown ()
+{
+    local uuid
+    local name
+    local line
+    local label
+    local -a values=()
+
+    [[ -s "$DDM_CROSS_REF_FILE" ]] || return 1
+
+    # Always allow manual entry.
+    values+=("Manual Blueprint URL/ID")
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+
+        [[ "$line" == *,* ]] || continue
+
+        uuid="${line%%,*}"
+        name="${line#*,}"
+        uuid="${uuid:l}"
+
+        # Ignore invalid UUIDs and empty names.
+        [[ "$uuid" =~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ]] || continue
+        [[ -n "$name" ]] || continue
+
+        # SwiftDialog --selectvalues uses commas as separators.
+        # Replace commas in display labels only.
+        name="${name//,/;}"
+        label="${name} (${uuid})"
+        values+=("$label")
+
+    done < "$DDM_CROSS_REF_FILE"
+
+    # Require at least one valid Blueprint mapping.
+    (( ${#values[@]} > 1 )) || return 1
+
+    # Sort Blueprint names, keeping manual entry first.
+    local -a sorted_values
+    sorted_values=("${(@on)values[2,-1]}")
+    values=("Manual Blueprint URL/ID" "${sorted_values[@]}")
+    printf '%s' "${(j:,:)values}"
+}
+
 function welcomemsg_blueprint ()
 {
-    message="**View DDM info from Blueprints**<br><br>You have selected to view information from a Blueprint ID.  Please paste the entire URL of your Jamf blueprint, and all systems "
-    message+="will be scanned for the existence of the blueprint (regardless of status).<br><br>*NOTE: If you choose to export the data to a CSV file, it will be created to show the data with more details.*"
+    local blueprint_list
+    local use_dropdown=false
+    local selected_blueprint
+    local blueprint_url
+    local manual_result
+    local buttonpress
+
+    # Check whether we have a usable cross-reference file.
+    if blueprint_list=$(build_blueprint_dropdown); then
+        use_dropdown=true
+        logMe "INFO: Blueprint cross-reference file available. Using dropdown selection."
+    else
+        logMe "INFO: No usable Blueprint cross-reference file. Using manual entry."
+    fi
+
+    message="**View DDM info from Blueprints**<br><br>"
+    if [[ "$use_dropdown" == true ]]; then
+        message+="Select a Blueprint from the list below.<br>"
+        message+="You can also choose Manual Blueprint URL/ID to enter a Blueprint not listed.<br><br>"
+    else
+        message+="Please enter the complete Blueprint URL or UUID.<br><br>"
+    fi
+    message+="All systems will be scanned for the selected Blueprint, regardless of deployment status.<br><br>"
+    message+="*NOTE: CSV exports include additional deployment details.*"
+
     MainDialogBody=(
         --bannerimage "${SD_BANNER_IMAGE}"
         --bannertitle "${SD_WINDOW_TITLE}"
@@ -2382,60 +2752,152 @@ function welcomemsg_blueprint ()
         --infotext "$jamfpro_url"
         --message "$message"
         --messagefont name=Arial,size=17
-        --vieworder "textfield,dropdown"
-        --selecttitle "CSV results" --selectvalues "Everything, Failed Only, Invalid Only, Active Only, Inactive Only, Mixed Only, Not Found Only" --selectdefault "Everything"
-        --textfield "Blueprint URL",name=BPUrl,required
-        --textfield "Blueprint Name (optional)",name=BPName
+    )
+
+    # Choose the appropriate Blueprint input
+
+    if [[ "$use_dropdown" == true ]]; then
+        MainDialogBody+=(
+            --vieworder "dropdown, checkbox"
+            --selecttitle "Select Blueprint"
+            --selectvalues "$blueprint_list"
+            --selectdefault "Manual Blueprint URL/ID"
+        )
+
+    else
+
+        MainDialogBody+=(
+            --textfield "Blueprint URL",name=BPUrl,required
+            --textfield "Blueprint Name (optional)",name=BPName
+        )
+    fi
+
+    # Existing reporting options.
+    MainDialogBody+=(
+        --selecttitle "CSV results"
+        --selectvalues "Everything,Failed Only,Invalid Only,Active Only,Inactive Only,Mixed Only,Not Found Only"
+        --selectdefault "Everything"
         --checkbox "Export CSV file",name="exportCSV"
         --checkbox "Display only matching systems",name="filterDisplay"
         --checkboxstyle switch
         --button1text "Continue"
         --button2text "Cancel"
         --ontop
-        --height 520
+        --height 560
         --json
         --moveable
     )
 
-    message=$("$SW_DIALOG" "${MainDialogBody[@]}" 2>/dev/null )
-
+    message=$("$SW_DIALOG" "${MainDialogBody[@]}" 2>/dev/null)
     buttonpress=$?
 
     case "$buttonpress" in
         0)
             ;;
-
         2)
             logMe "Blueprint scan canceled by the user."
             return 0
             ;;
-
         *)
             logMe "WARNING: Blueprint dialog exited with code ${buttonpress}" >&2
             return 1
             ;;
     esac
-    local blueprint_url
 
-    blueprint_url=$(jq -r '.BPUrl // empty' <<< "$message")
-    blueprint_url="${blueprint_url%%\?*}"
-    blueprint_url="${blueprint_url%%\#*}"
-    blueprint_url="${blueprint_url%/}"
-    blueprintID="${blueprint_url##*/}"
+    # Preserve existing reporting selections.
+    writeCSVFile=$(printf '%s' "$message" | jq -r '.exportCSV // false')
+    displayResults=$(printf '%s' "$message" | jq -r '."CSV results".selectedValue // "Everything"')
+    filterDisplay=$(printf '%s' "$message" | jq -r '.filterDisplay // false')
 
-    if [[ -z "$blueprintID" ]]; then
-        display_failure_message "A valid Blueprint URL or Blueprint ID was not provided."
-        return 1
+    blueprintName=""
+
+    # Resolve Blueprint selection.
+    if [[ "$use_dropdown" == true ]]; then
+
+        selected_blueprint=$(printf '%s' "$message" | jq -r '."Select Blueprint".selectedValue // empty')
+
+        if [[ -z "$selected_blueprint" ]]; then
+            display_failure_message "No Blueprint was selected."
+            return 1
+        fi
+
+        if [[ "$selected_blueprint" == "Manual Blueprint URL/ID" ]]; then
+
+            # Display a separate manual-entry dialog.
+            local -a ManualDialogBody=(
+                --bannerimage "${SD_BANNER_IMAGE}"
+                --bannertitle "${SD_WINDOW_TITLE}"
+                --subtitle "${BANNER_SUBTITLE}"
+                --titlefont "shadow=1,color=${BANNER_TEXT_COLOR},offset=${BANNER_TEXT_PADDING}"
+                --icon "${SD_ICON_FILE}"
+                --infobox "${SD_INFO_BOX_MSG}"
+                --overlayicon "${OVERLAY_ICON}"
+                --message "Enter the Blueprint URL or UUID you wish to scan."
+                --messagefont name=Arial,size=17
+                --textfield "Blueprint URL",name=BPUrl,required
+                --textfield "Blueprint Name (optional)",name=BPName
+                --button1text "Continue"
+                --button2text "Cancel"
+                --height 470
+                --json
+                --moveable
+            )
+
+            manual_result=$("$SW_DIALOG" "${ManualDialogBody[@]}" 2>/dev/null)
+            buttonpress=$?
+
+            case "$buttonpress" in
+                0)
+                    ;;
+                2)
+                    logMe "Manual Blueprint entry canceled."
+                    return 0
+                    ;;
+                *)
+                    logMe "WARNING: Manual Blueprint dialog failed." >&2
+                    return 1
+                    ;;
+            esac
+
+            blueprint_url=$(printf '%s' "$manual_result" | jq -r '.BPUrl // empty')
+            blueprintName=$(printf '%s' "$manual_result" | jq -r '.BPName // empty')
+        else
+            # Extract UUID from the selected label.
+            blueprintID="${selected_blueprint##*\(}"
+            blueprintID="${blueprintID%\)}"
+
+            # Extract friendly name for CSV naming.
+            blueprintName="${selected_blueprint% \(*}"
+
+            logMe "INFO: Selected Blueprint: ${blueprintName} (${blueprintID})"
+        fi
+
+    else
+
+        # No cross-reference file: preserve original manual entry.
+        blueprint_url=$(printf '%s' "$message" | jq -r '.BPUrl // empty')
+        blueprintName=$(printf '%s' "$message" | jq -r '.BPName // empty')
     fi
+
+    # Parse manually entered URLs or UUIDs.
+    if [[ -n "$blueprint_url" ]]; then
+
+        blueprint_url="${blueprint_url%%\?*}"
+        blueprint_url="${blueprint_url%%\#*}"
+        blueprint_url="${blueprint_url%/}"
+        blueprintID="${blueprint_url##*/}"
+
+    fi
+
+    # Validate the resolved Blueprint UUID.
     if [[ ! "$blueprintID" =~ '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$' ]]; then
         display_failure_message "A valid Blueprint UUID was not provided."
         return 1
+
     fi
+
     blueprintID="${blueprintID:l}"
-    writeCSVFile=$(printf '%s' "$message" | jq -r '.exportCSV // false')
-    blueprintName=$(printf '%s' "$message" | jq -r '.BPName // empty')
-    displayResults=$(printf '%s' "$message" | jq -r '."CSV results".selectedValue // "Everything"')
-    filterDisplay=$(printf '%s' "$message" | jq -r '.filterDisplay // false')
+    logMe "INFO: Scanning Blueprint UUID: ${blueprintID}"
     process_blueprint "$blueprintID"
 }
 
@@ -3739,6 +4201,9 @@ create_infobox_message
 
 OVERLAY_ICON=$(Jamf_which_self_service)
 
+# Automatically refresh Blueprint mappings when Platform API is available.
+Jamf_refresh_blueprint_crossref
+
 # Show the welcome message and give the user some options
 while true; do
     computer_id=""
@@ -3766,10 +4231,11 @@ while true; do
     welcomemsg
     [[ "$DDMOption" == "quit" ]] && cleanup_and_exit 0
 
-    if [[ "$DDMOption" == *"Populate"* ]]; then
+    if [[ "$DDMOption" == "Manage Cross Reference File" ]]; then
         welcomemsg_crossreference
         continue
     fi
+
     # Select OAuth client-credentials authentication when the supplied
     # Client ID is UUID-formatted; otherwise use Jamf bearer-token authentication.
     case "$JAMF_TOKEN" in
@@ -3797,14 +4263,32 @@ while true; do
     typeset -i operation_status=0
 
     case "$DDMOption" in
-        *"Force Sync"*)     welcomemsg_forcesync || operation_status=$? ;;
-        *"View Single"*)    welcomemsg_individual || operation_status=$? ;;
-        *"Group"*)          welcomemsg_group || operation_status=$? ;;
-        *"Blueprint"*)      welcomemsg_blueprint || operation_status=$? ;;
+
+        *"Populate"*)
+            welcomemsg_crossreference || operation_status=$?
+            ;;
+
+        *"Force Sync"*)
+            welcomemsg_forcesync || operation_status=$?
+            ;;
+
+        *"View Single"*)
+            welcomemsg_individual || operation_status=$?
+            ;;
+
+        *"Group"*)
+            welcomemsg_group || operation_status=$?
+            ;;
+
+        *"Blueprint"*)
+            welcomemsg_blueprint || operation_status=$?
+            ;;
+
         *)
             logMe "ERROR: Invalid option selected: ${DDMOption}" >&2
             cleanup_and_exit 1
             ;;
+
     esac
 
     if ! Jamf_invalidate_token; then
