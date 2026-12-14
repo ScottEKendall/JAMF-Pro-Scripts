@@ -54,6 +54,8 @@ For example, an administrator deploying a new configuration across hundreds of d
 
 This utility requires **Jamf Pro Platform API credentials** with permission to read Blueprints and their deployment reports. Create an appropriate API client in your Jamf environment and provide its **Environment ID**, **Client ID**, and **Client Secret**. Use the least privileges needed for reporting; do not embed real credentials in the script or commit them to GitHub.
 
+Getting stated with Platform API can be found [here](https://developer.jamf.com/platform-api/reference/getting-started-with-platform-api)
+
 ### Jamf Pro script parameters
 
 When deploying through a Jamf Pro policy, configure the script parameters as follows:
