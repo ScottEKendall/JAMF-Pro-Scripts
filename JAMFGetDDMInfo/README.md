@@ -21,7 +21,7 @@ GetDDMInfo bridges that gap by providing:
 * Smart Group and Static Group reporting
 * Force DDM Sync operations
 * Software Update failure analysis
-* Blueprint cross-reference support
+* Blueprint cross-reference support, automatic Platform API refresh, and name-based Blueprint selection
 * CSV export capabilities
 * Friendly graphical interface using SwiftDialog
 
@@ -44,6 +44,16 @@ GetDDMInfo bridges that gap by providing:
 * Software Update Status
 * Software Update Failures
 
+
+## New Features & Improvements for v1.2
+- Jamf Platform API Integration: Added support for automatically retrieving Blueprint IDs and names using the Jamf Platform API.
+- Automatic Blueprint Cross-Reference Updates: Automatically generates and refreshes DDMCrossRef.csv at startup when valid Platform API credentials are available.
+- Blueprint Selection Dropdown: Administrators can now select Blueprints by name instead of manually entering Blueprint URLs or UUIDs.
+- Optional Platform API Support: Administrators without Platform API credentials can continue using existing cross-reference files or manually enter Blueprint information.
+- Improved Cross-Reference Management: Renamed Populate Cross Reference File to Manage Cross Reference File, allowing administrators to review and edit Blueprint mappings.
+- Improved API Reliability: Added paginated Blueprint retrieval, response validation, and safeguards against incomplete API results.
+- Safer File Updates: Automatic cross-reference refreshes use atomic file replacement, preserving existing mappings if retrieval fails.
+- Interface Enhancements: Updated SwiftDialog workflows with Blueprint selection, manual-entry fallback, and improved instructions.
 
 ### Blueprint Scanning ###
 
@@ -99,20 +109,51 @@ Useful when:
 * Verifying DDM state reporting
 
 
-### Blueprint Friendly Names ###
+### Blueprint Friendly Names and Selection (v1.2) ###
 
-Jamf reports Blueprint UUIDs but does not provide a convenient way to associate names with those identifiers.
+GetDDMInfo can associate Blueprint UUIDs with human-readable names using `~/Documents/DDMCrossRef.csv`. With **optional Jamf Platform API credentials**, the app automatically retrieves Blueprint IDs and names at startup, validates the complete paginated inventory, and safely refreshes the cross-reference file. If retrieval fails, the existing file is retained.
 
-GetDDMInfo supports a cross-reference file:
+When a valid cross-reference file is present, **View DDM info from Blueprints** offers a name-based dropdown, plus **Manual Blueprint URL/ID** for a Blueprint not listed. Without a cross-reference file, the original manual URL/UUID entry remains available. Administrators can review and edit mappings through **Manage Cross Reference File**.
 
-```
-UUID,Blueprint Name
+The cross-reference format is one `UUID,Blueprint Name` pair per line (without a header):
+
+```text
 8bb536f0-140a-44e5-8e88-fe88523e9742,macOS Sequoia Update
 28fc7d80-ff53-4aed-8541-e2458b5dbf5f,Security Baseline
 ```
+
 ![](./JAMFGetDDMInfo-CrossRef.png)
 
-Blueprint names will automatically appear throughout reports and device views.
+Blueprint names also appear in reports and device views where a mapping exists. Automatic refresh replaces local mappings with current names from the Platform API; manually customized names may be overwritten at the next successful refresh.
+
+### API Configuration: Jamf Pro and Optional Jamf Platform API ###
+
+**GetDDMInfo uses two API services:**
+
+- **Jamf Pro API (required for DDM operations):** Uses the selected Jamf Pro server (for example, `https://your-server.jamfcloud.com`) for device inventory, DDM status, and Force Sync. Existing credentials are supplied as script parameters **4** (client ID or account identifier) and **5** (secret/password), with optional server override in **6**. Keep your existing Jamf Pro API permissions and configuration.
+- **Jamf Platform API (optional):** Uses `https://<region>.api.jamfcloud.com` to list Blueprints for the cross-reference and dropdown. It has a **separate OAuth client ID, client secret, and environment UUID**. The Platform API credential needs the **`blueprints:read`** permission. It does not replace the Jamf Pro API credentials.
+
+#### Set up Platform API access
+
+1. In your Jamf Platform API administration/configuration workflow, provision an OAuth client with the **`blueprints:read`** scope/permission for the intended environment. Record its **client ID** and **client secret**. Use an appropriately restricted read-only client; do not put secrets in a public repository.
+2. Obtain the **environment UUID** for the same Jamf environment you intend to scan and determine its Platform API **region** (`us`, `eu`, or `apac`).
+3. Supply the following **additional script parameters** when deploying/running `JAMFGetDDMInfo.sh`:
+
+   | Parameter | Value | Example |
+   | --- | --- | --- |
+   | **7** | Platform API region (defaults to `us`) | `us` |
+   | **8** | Platform environment UUID | `YOUR-ENVIRONMENT-UUID` |
+   | **9** | Platform OAuth client ID | `YOUR-PLATFORM-CLIENT-ID` |
+   | **10** | Platform OAuth client secret | `YOUR-PLATFORM-CLIENT-SECRET` |
+
+   Alternatively, the script accepts environment variables `JAMF_REGION`, `JAMF_ENVIRONMENT_ID`, `JAMF_PLATFORM_CLIENT_ID`, and `JAMF_PLATFORM_CLIENT_SECRET`. These override parameters 7–10 respectively. For Jamf Pro policy deployment, configure parameters 7–10 in the policy/script configuration; keep the secret protected and restrict access to its configuration.
+
+4. Launch GetDDMInfo. With valid Platform credentials, startup logs should include `SUCCESS: Platform API authentication completed.` and `SUCCESS: Blueprint cross-reference automatically updated.` The file is written to the logged-in user's `~/Documents/DDMCrossRef.csv`.
+5. Open **View DDM info from Blueprints** and select a friendly Blueprint name from the dropdown. **Manage Cross Reference File** allows review or manual edits.
+
+**Without Platform API access:** Leave parameters 7–10 unset. Existing Jamf Pro DDM functions continue to work. If a cross-reference file already exists, the Blueprint dropdown uses it; otherwise the admin can paste a Blueprint URL or UUID. Platform API errors do not prevent the normal DDM workflow.
+
+**Multi-server note:** The current cross-reference path is shared across Jamf Pro server selections. Ensure that the Platform environment UUID matches the Jamf Pro server being scanned; do not reuse a file populated for a different environment without checking its mappings.
 
 ## Software Update Reporting ##
 
@@ -188,7 +229,7 @@ GetDDMInfo includes extensive validation and resiliency features:
 * Worker failure detection
 * Progress synchronization
 
-Jamf Pro API Required permissions include:
+Jamf Pro API required permissions include:
 ```
 Read Computers
 Read Computer Groups
@@ -221,7 +262,7 @@ If you are using Managed Software Updates, you can list all declarations associa
 ### Summary of What You Can't Easily Get ###
 
 It's important to note that the Jamf API does not offer simple endpoints to:
-* List all human-readable Blueprint Names in your system in a single list.
+* List all human-readable Blueprint names using the **Jamf Pro API alone**. The optional **Jamf Platform API** now provides this inventory for GetDDMInfo v1.2.
 * Get a top-level aggregate "Status of Blueprint X" across all devices in one request.
 * Manage or edit the blueprint definitions themselves via API calls (this is done in the GUI).
 
@@ -309,3 +350,8 @@ It's important to note that the Jamf API does not offer simple endpoints to:
 ||       Improved SwiftDialog list, dropdown, progress, and result handling
 ||       Added safer temporary files, locking, cleanup, and startup validation
 ||       Improved logging and error handling throughout
+| **1.2** | Added optional Jamf Platform API Blueprint inventory retrieval (`blueprints:read`) with separate credentials and environment configuration. |
+| | Automatically refreshes the Blueprint cross-reference at startup when Platform API access is configured; validates pagination and preserves existing mappings on retrieval failure. |
+| | Added name-based Blueprint dropdown with manual URL/UUID fallback; works with a previously saved cross-reference even without Platform API access. |
+| | Renamed **Populate Cross Reference File** to **Manage Cross Reference File** and improved cross-reference review/editing. |
+| | Added safer atomic replacement for automatic cross-reference updates and updated SwiftDialog instructions. |
