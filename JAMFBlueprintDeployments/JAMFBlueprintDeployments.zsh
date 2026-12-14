@@ -3,9 +3,9 @@
 # by: Scott Kendall
 #
 # Written: 12/12/2026
-# Last updated: 12/12/2026
+# Last updated: 12/14/2026
 #
-# Script Purpose:
+# Script Purpose: Monitor Blueprint deployment status and track deployment progress over time.
 #
 # 1.0 - Jamf Pro Blueprint deployment reporting via the Jamf Platform API.
 #     - Live SwiftDialog dashboard with deployment statistics and progress.
@@ -554,7 +554,7 @@ function show_results ()
         --width "$WINDOW_WIDTH"
         --height 850
         --ignorednd
-        --moveable
+        --resizable
         --quitkey 0
         --progress "$count"
         --progresstext "Preparing Blueprint deployment reports..."
@@ -1626,6 +1626,7 @@ function show_blueprint_history ()
         --infobox "$SD_INFO_BOX_MSG" \
         --width "$WINDOW_WIDTH" \
         --height 850 \
+        --moveable \
         --button1text "Back"
 
     return 0
