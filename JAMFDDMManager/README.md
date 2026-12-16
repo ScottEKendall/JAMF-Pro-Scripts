@@ -232,6 +232,8 @@ Blueprint names also appear in reports and device views where a mapping exists. 
 4. Launch JAMFDDMManager. With valid Platform credentials, startup logs should include `SUCCESS: Platform API authentication completed.` and `SUCCESS: Blueprint cross-reference automatically updated.` The file is written to the logged-in user's `~/Documents/DDMCrossRef.csv`.
 5. Open **View DDM info from Blueprints** and select a friendly Blueprint name from the dropdown. **Manage Cross Reference File** allows review or manual edits.
 
+![](./JAMFDDMManager-Parms.png)
+
 **Without Platform API access:** Leave parameters 7–10 unset. Existing Jamf Pro DDM functions continue to work, but the Blueprint Deployment Dashboard will not be available. If a cross-reference file already exists, the Blueprint dropdown uses it; otherwise the admin can paste a Blueprint URL or UUID. Platform API errors do not prevent the normal DDM workflow.
 
 **Multi-server note:** The current cross-reference path is shared across Jamf Pro server selections. Ensure that the Platform environment UUID matches the Jamf Pro server being scanned; do not reuse a file populated for a different environment without checking its mappings.
