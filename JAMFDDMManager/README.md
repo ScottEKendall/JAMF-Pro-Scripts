@@ -19,6 +19,20 @@ Use it to inspect individual Macs, scan Blueprint assignments and Jamf Pro Smart
 - **Safer administration:** Atomic manual cross-reference file replacement, clearer error propagation, private temporary resources, and cleanup handling.
 - **Updated Help and navigation:** Application-specific guidance, dedicated filter/search options, and direct access to history from the Options window.
 
+## What's new in JAMFDDMManager 1.1
+
+Enhancements
+- Added Blueprint discovery totals to deployment progress reporting.
+- Improved live progress messages showing processed versus total deployed Blueprints.
+- Added individual Blueprint names to historical comparison results when Blueprints are added or removed.
+- Improved historical comparison status descriptions and indicators.
+- Refined deployment dashboard progress and completion messaging.
+
+Fixes
+
+- Fixed historical comparisons not displaying newly added or removed Blueprints in the results list, despite including them in summary counts.
+
+
 ## Blueprint Deployment Dashboard
 
 Select **Blueprint Deployment Dashboard** from the main menu to retrieve deployment health for deployed Blueprints. The dashboard shows succeeded, failed, pending, and unavailable report counts. Use **Options** to search by name or filter by deployment health; select **View History** within Options to compare snapshots. **Export CSV** writes all retrieved results, even when the on-screen list is filtered, and returns to the dashboard without another API retrieval.
@@ -444,6 +458,13 @@ It's important to note that the Jamf API does not offer simple endpoints to:
 | Version | Changes |
 | --- | --- |
 | **1.0** | Initial unified release combining GetDDMInfo v1.2 device-level DDM administration with Blueprint deployment dashboard, CSV export, local filtering/search, automatic snapshots, history comparisons, API separation, and improved cleanup/file safety. |
+| **1.1** | Enhanced Blueprint deployment progress reporting.
+||       Added total deployed Blueprint counts to live progress updates.
+||       Improved report completion status messaging.
+||       Fixed historical comparisons to display newly added and
+||       removed Blueprints alongside existing deployment changes.
+||       Refined historical comparison status descriptions.
+
 
 ## Operational notes
 

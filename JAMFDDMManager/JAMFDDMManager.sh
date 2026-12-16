@@ -18,7 +18,13 @@
 #       Added CSV export, filtering, and searching
 #       Added historical snapshots and comparisons
 #       Integrated dashboard navigation and cleanup
-#
+# 1.1 - Enhanced Blueprint deployment progress reporting.
+#       Added total deployed Blueprint counts to live progress updates.
+#       Improved report completion status messaging.
+#       Fixed historical comparisons to display newly added and
+#       removed Blueprints alongside existing deployment changes.
+#       Refined historical comparison status descriptions.
+
 ######################################################################################################
 #
 # Global "Common" variables
@@ -32,7 +38,7 @@ USER_UID=$(id -u "$LOGGED_IN_USER")
 
 MAIN_PID=$$
 SCRIPT_NAME="JAMFDDMManager"
-SCRIPT_VERSION="1.0"
+SCRIPT_VERSION="1.1"
 
 FREE_DISK_SPACE=$(($( /usr/sbin/diskutil info / | grep "Free Space" | awk '{print $6}' | cut -c 2- ) / 1024 / 1024 / 1024 ))
 MACOS_NAME=$(sw_vers -productName)
@@ -2342,7 +2348,7 @@ function welcomemsg ()
     message+="Additional options will be available based on your selection."
 
     helpmessageurl="https://support.apple.com/guide/deployment/intro-to-declarative-device-management-depb1bab77f8/web"
-    helpmessage="## About Jamf DDM Manager ##<br>"
+    helpmessage="## About Jamf DDM Manager  v$SCRIPT_VERSION ##<br>"
     helpmessage+="Monitor Blueprint deployments, troubleshoot DDM status, and manage macOS devices through Jamf Pro.<br><br>"
     helpmessage+="**Available Actions**<br><br>"
     helpmessage+="**Blueprint Deployment Dashboard**<br>"
@@ -2737,6 +2743,10 @@ function run_blueprint_deployment_dashboard ()
     count="${count//[[:space:]]/}"
 
     : > "$BP_TEMP_DIR/display.jsonl" || return 1
+    # Record the total number of discovered Blueprints.
+    local discovered_count="$expected_count"
+
+    logMe "INFO: Discovered ${discovered_count} Blueprints; ${count} are deployed."
 
     logMe "INFO: Found ${count} deployed Blueprints."
     logMe "INFO: Beginning Blueprint deployment report retrieval."
@@ -2746,6 +2756,8 @@ function run_blueprint_deployment_dashboard ()
         return 1
     fi
 
+    # Display the inventory totals before report retrieval begins.
+    print -r -- "progresstext: Discovered ${discovered_count} Blueprints. Processing ${count} deployed Blueprints." >> "$BP_DIALOG_COMMAND_FILE"
     logMe "INFO: Blueprint Deployment Dashboard opened."
 
     while IFS= read -r row; do
@@ -3266,6 +3278,7 @@ function process_blueprint_batch ()
         (( processed++ ))
 
         logMe "INFO: Completed ${processed}/${count} Blueprint reports."
+        print -r -- "progresstext: Processed ${processed} of ${count} deployed Blueprints." >> "$BP_DIALOG_COMMAND_FILE"
 
         # Update the live Blueprint dashboard.
         if ! update_blueprint_dialog; then
@@ -4065,19 +4078,53 @@ function show_blueprint_history ()
             ),
 
             listitem: (
-                $r.comparisons
-                | sort_by(priority, .name)
-                | map(
-                    {
-                        title: .name,
-                        status: status_icon,
-
-                        statustext: (
-                            (.change.succeeded | signed) +
-                            " successful | " +
-                            .trend
+                (
+                    # Existing Blueprints with deployment changes.
+                    (
+                        $r.comparisons
+                        | sort_by(priority, .name)
+                        | map(
+                            {
+                                title: .name,
+                                status: status_icon,
+                                statustext: (
+                                    (.change.succeeded | signed) +
+                                    " successful | " +
+                                    .trend
+                                )
+                            }
                         )
-                    }
+                    )
+
+                    +
+
+                    # Newly added Blueprints.
+                    (
+                        $r.addedBlueprints
+                        | sort_by(.name)
+                        | map(
+                            {
+                                title: .name,
+                                status: "success",
+                                statustext: "Added since previous snapshot"
+                            }
+                        )
+                    )
+
+                    +
+
+                    # Blueprints removed since the previous snapshot.
+                    (
+                        $r.removedBlueprints
+                        | sort_by(.name)
+                        | map(
+                            {
+                                title: .name,
+                                status: "fail",
+                                statustext: "Removed since previous snapshot"
+                            }
+                        )
+                    )
                 )
             )
         }
