@@ -5,7 +5,7 @@
 # by: Scott Kendall
 #
 # Written: 12/10/2025
-# Last updated: 04/13/2026
+# Last updated: 12/18/2026
 #
 # Script Purpose: Allow the user to choose from a selection of wallpapers and set that as their background
 # 
@@ -19,6 +19,7 @@
 #       Fixed variable names in the defaults file section
 # 2.0 - Updated SD Version requirements to 3.1.0
 #       Added ability to set subtitle, color, and padding from defaults file
+# 2.1 - Added option to close the window after a wallpaper is set (parameter 4)
 
 
 ######################################################################################################
@@ -95,6 +96,7 @@ SD_INFO_BOX_MSG="You can preview the picture using the carousel images and then 
 
 JAMF_LOGGED_IN_USER=${3:-"$LOGGED_IN_USER"}    # Passed in by JAMF automatically
 SD_FIRST_NAME="${(C)JAMF_LOGGED_IN_USER%%.*}"    
+CLOSE_AFTER_SET="${4:-"No"}"                     # Close the window after setting a wallpaper (Yes/No)
 
 ####################################################################################################
 #
@@ -342,5 +344,6 @@ while true; do
     selectedDisplay=$(echo "${dialogOutput}" | grep '"Which Display" index :' | awk '{print $NF}' | tr -d '"')
 
     runAsUser $DESKTOPPR_APP "$selectedDisplay" "${WALLPAPER_DIR}/${selectedWallpaperName}"
+    [[ "${CLOSE_AFTER_SET:l}" == "yes" ]] && { logMe "Wallpaper set, closing"; break; }
 done
 cleanup_and_exit 0
