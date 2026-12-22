@@ -5,7 +5,7 @@
 # by: Scott Kendall
 #
 # Written: 10/16/2025
-# Last updated: 10/26/2026
+# Last updated: 12/22/2026
 #
 # Script Purpose: Search for strings inside all Configuration Profiles
 #
@@ -29,6 +29,17 @@
 #       Improved SwiftDialog startup, readiness checks, progress updates, and error handling
 #       Changed profile searches to case-insensitive literal-text matching
 #       Improved validation, logging, and failure handling throughout the script
+# 3.0 - Added support for searching Jamf Platform API Blueprints
+#       Added Search Location selection for Configuration Profiles, Blueprints, or Both
+#       Added Platform API OAuth authentication and Blueprint retrieval
+#       Added parallel Blueprint processing and configuration payload searching
+#       Added combined search results from Jamf Pro and Platform APIs
+#       Added distinct icons and labels for Configuration Profiles and Blueprints
+#       Added automatic sorting to display matching results first
+#       Made Platform API credentials optional
+#       Added automatic fallback to Configuration Profile searching when Platform API authentication is unavailable
+#       Dynamically adjusted the welcome dialog based on Platform API availability
+#       Preserved existing Jamf Pro API authentication and Configuration Profile functionality
 
 ######################################################################################################
 #
@@ -121,6 +132,25 @@ JAMF_PARAMETER_USER="${3:-}"    #If run from Jamf, this will be the logged in us
 CLIENT_ID="${4:-}"              #Client ID for Jamf API authentication (if using Client ID/Secret)
 CLIENT_SECRET="${5:-}"          #Client Secret for Jamf API authentication (if using Client ID/Secret)
 JAMF_SERVER="${6:-}"            #Override the Jamf server URL if needed (if not passed, will use the defaults file or the local Jamf binary to determine the server URL)
+#################################################
+#
+# Jamf Platform API credentials
+#
+#################################################
+
+PLATFORM_CLIENT_ID="${7:-}"
+PLATFORM_CLIENT_SECRET="${8:-}"
+PLATFORM_ENVIRONMENT_ID="${9:-}"
+
+# Platform API region
+PLATFORM_REGION="us"
+
+# Platform API Gateway
+PLATFORM_API_URL="https://${PLATFORM_REGION}.api.jamfcloud.com"
+
+# Platform authentication state
+PLATFORM_ACCESS_TOKEN=""
+PLATFORM_TOKEN_EXPIRES_EPOCH=0
 
 # Determine which Jamf API authentication method is being used.
 CLIENT_ID_REGEX='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
@@ -347,6 +377,11 @@ function cleanup_and_exit ()
     [[ -n "${DIALOG_COMMAND_FILE:-}" ]] && rm -f -- "$DIALOG_COMMAND_FILE"
     [[ -n "${DIALOG_COMMAND_FILE:-}" ]] && rm -rf -- "${DIALOG_COMMAND_FILE}.lock"
 
+    [[ -n "${RESULT_STATUS_DIR:-}" ]] && rm -rf -- "$RESULT_STATUS_DIR"
+
+    # Clear Platform API authentication state
+    PLATFORM_ACCESS_TOKEN=""
+    PLATFORM_TOKEN_EXPIRES_EPOCH=0
     exit "$exit_code"
 }
 
@@ -399,6 +434,9 @@ function make_temp_files ()
         DIALOG_COMMAND_FILE=""
         return 1
     fi
+
+    RESULT_STATUS_DIR=$(mktemp -d "/var/tmp/${SCRIPT_NAME}_results.XXXXX") || return 1
+    chmod 700 "$RESULT_STATUS_DIR" || return 1
 
     return 0
 }
@@ -664,6 +702,12 @@ function update_display_list ()
                 logMe "ERROR: Unable to write SwiftDialog update for index ${list_index}."
                 return 1
             fi
+            # Each worker owns a unique index, so no additional lock is needed.
+            if [[ -n "${RESULT_STATUS_DIR:-}" ]]; then
+                jq -cn --arg status "$status_value" --arg text "$status_text" \
+                    '{status:$status,statustext:$text}' \
+                    > "${RESULT_STATUS_DIR}/${list_index}.json" || return 1
+            fi
             ;;
         "progress" )
             #
@@ -681,6 +725,68 @@ function update_display_list ()
             ;;
         
 	esac
+    return 0
+}
+
+function show_matches_first ()
+{
+    # Rebuild the completed list with matches first, preserving every
+    # item's final status and original relative order within each group.
+    local statusesFile="" sortedJSON="" index=0 itemCount=0
+    local statusFile=""
+
+    statusesFile=$(mktemp "/var/tmp/${SCRIPT_NAME}_statuses.XXXXX") || return 1
+    sortedJSON=$(mktemp "/var/tmp/${SCRIPT_NAME}_sorted.XXXXX") || {
+        rm -f -- "$statusesFile"
+        return 1
+    }
+
+    itemCount=$(jq -r '.listitem | length' "$JSON_DIALOG_BLOB") || return 1
+    : > "$statusesFile"
+    for (( index=0; index<itemCount; index++ )); do
+        statusFile="${RESULT_STATUS_DIR}/${index}.json"
+        if [[ -s "$statusFile" ]]; then
+            jq -c --argjson index "$index" '. + {index:$index}' "$statusFile" >> "$statusesFile" || return 1
+        fi
+    done
+
+    if ! jq --slurpfile results "$statusesFile" '
+        .listitem |= (
+            to_entries
+            | map(. as $entry
+                | ($results | map(select(.index == $entry.key)) | last) as $result
+                | $entry.value + {
+                    status: ($result.status // $entry.value.status),
+                    statustext: ($result.statustext // $entry.value.statustext),
+                    _order: $entry.key
+                  }
+              )
+            | sort_by((if .status == "success" then 0
+                       elif .status == "fail" or .status == "error" then 1
+                       else 2 end), ._order)
+            | map(del(._order))
+        )
+        | .button1disabled = false
+    ' "$JSON_DIALOG_BLOB" > "$sortedJSON"; then
+        logMe "ERROR: Unable to sort the completed search results."
+        rm -f -- "$statusesFile" "$sortedJSON"
+        return 1
+    fi
+    rm -f -- "$statusesFile"
+
+    # SwiftDialog does not reorder existing list items through index updates.
+    # Close the progress window, then display the completed sorted list.
+    if [[ -n "${DIALOG_PROCESS:-}" ]] && kill -0 "$DIALOG_PROCESS" 2>/dev/null; then
+        write_dialog_command "quit:" || return 1
+        wait "$DIALOG_PROCESS" 2>/dev/null
+    fi
+    cat "$sortedJSON" > "$JSON_DIALOG_BLOB" || return 1
+    rm -f -- "$sortedJSON"
+    : > "$DIALOG_COMMAND_FILE"
+    update_display_list "create" || return 1
+    update_display_list "progress" "" "" "Matches shown first" "100"
+    update_display_list "buttonenable"
+    logMe "Completed results reordered with matches first."
     return 0
 }
 
@@ -1356,12 +1462,753 @@ function JAMF_retrieve_data_blob ()
     }
 }
 
+function JAMF_PLATFORM_check_credentials ()
+{
+    # PURPOSE:
+    # Validate Jamf Platform API credentials and environment ID.
+    #
+    # RETURNS:
+    # 0 = Success
+    # 1 = Failure
+
+    if [[ -z "$PLATFORM_CLIENT_ID" || -z "$PLATFORM_CLIENT_SECRET" || -z "$PLATFORM_ENVIRONMENT_ID" ]]; then
+        logMe "ERROR: Platform API credentials or Environment ID are missing."
+        return 1
+    fi
+
+    local uuid_regex='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+
+    if [[ ! "$PLATFORM_ENVIRONMENT_ID" =~ $uuid_regex ]]; then
+        logMe "ERROR: Invalid Platform Environment ID."
+        return 1
+    fi
+
+    logMe "Platform API credentials validated."
+    return 0
+}
+
+function JAMF_PLATFORM_get_access_token ()
+{
+    # PURPOSE:
+    # Obtain a Jamf Platform API OAuth access token.
+    #
+    # RETURNS:
+    # 0 = Success
+    # 1 = Failure
+
+    local response_file=""
+    local http_status=""
+    local curl_status=0
+    local token=""
+    local expires_in=""
+    local -a curlArgs
+
+    response_file=$(mktemp "/var/tmp/${SCRIPT_NAME}.platform-token.XXXXX") || {
+        logMe "ERROR: Unable to create Platform token response file."
+        return 1
+    }
+
+    chmod 600 "$response_file" || {
+        logMe "ERROR: Unable to secure Platform token response file."
+        rm -f -- "$response_file"
+        return 1
+    }
+
+    {
+        JAMF_build_curl_args "$response_file"
+        curlArgs=("${CURL_ARGS[@]}")
+
+        curlArgs+=(
+            --write-out "%{http_code}"
+            --request POST
+            --header "Content-Type: application/x-www-form-urlencoded"
+            --data-urlencode "client_id=${PLATFORM_CLIENT_ID}"
+            --data-urlencode "client_secret=${PLATFORM_CLIENT_SECRET}"
+            --data-urlencode "grant_type=client_credentials"
+        )
+
+        http_status=$(curl "${curlArgs[@]}" "${PLATFORM_API_URL}/auth/token")
+
+        curl_status=$?
+
+        if (( curl_status != 0 )); then
+            logMe "ERROR: Platform OAuth request failed. curl exit ${curl_status}"
+            return 1
+        fi
+
+        if [[ "$http_status" != "200" ]]; then
+            logMe "ERROR: Platform OAuth returned HTTP ${http_status}"
+            return 1
+        fi
+
+        if ! jq -e 'type == "object"' "$response_file" >/dev/null 2>&1; then
+            logMe "ERROR: Invalid Platform OAuth JSON response."
+            return 1
+        fi
+
+        if ! token=$(jq -er '.access_token | strings | select(length > 0)' "$response_file"); then
+            logMe "ERROR: Platform OAuth response contains no access token."
+            return 1
+        fi
+
+        if ! expires_in=$(jq -er '.expires_in | numbers | floor | select(. > 0)' "$response_file"); then
+            logMe "ERROR: Platform OAuth response contains invalid expiration."
+            return 1
+        fi
+
+        PLATFORM_ACCESS_TOKEN="$token"
+        PLATFORM_TOKEN_EXPIRES_EPOCH=$(( EPOCHSECONDS + expires_in ))
+
+        logMe "Platform API OAuth access token successfully obtained."
+
+        return 0
+
+    } always {
+        rm -f -- "$response_file"
+    }
+}
+
+function JAMF_PLATFORM_ensure_valid_token ()
+{
+    # PURPOSE:
+    # Ensure the Platform API token is valid.
+    #
+    # RETURNS:
+    # 0 = Success
+    # 1 = Failure
+
+    local -i renewal_buffer=60
+
+    if [[ -n "$PLATFORM_ACCESS_TOKEN" ]] &&
+       (( PLATFORM_TOKEN_EXPIRES_EPOCH > 0 )) &&
+       (( EPOCHSECONDS + renewal_buffer < PLATFORM_TOKEN_EXPIRES_EPOCH )); then
+
+        return 0
+    fi
+
+    logMe "Platform API token missing or nearing expiration."
+
+    PLATFORM_ACCESS_TOKEN=""
+    PLATFORM_TOKEN_EXPIRES_EPOCH=0
+
+    if ! JAMF_PLATFORM_get_access_token; then
+        logMe "ERROR: Unable to refresh Platform API token."
+        return 1
+    fi
+
+    return 0
+}
+
+function JAMF_PLATFORM_retrieve_data_blob ()
+{
+    # PURPOSE:
+    # Retrieve JSON data from the Jamf Platform API.
+    #
+    # PARAMETERS:
+    # $1 = Platform API endpoint
+    #
+    # RETURNS:
+    # JSON response written to stdout
+    #
+    # RETURN CODE:
+    # 0 = Success
+    # 1 = Failure
+
+    local api_endpoint="${1:-}"
+    local response_file=""
+    local http_status=""
+    local curl_status=0
+    local -a curlArgs
+
+    if [[ -z "$api_endpoint" ]]; then
+        logMe "ERROR: No Platform API endpoint provided."
+        return 1
+    fi
+
+    if [[ -z "$PLATFORM_ACCESS_TOKEN" ]]; then
+        logMe "ERROR: No Platform API access token available."
+        return 1
+    fi
+
+    response_file=$(mktemp "/var/tmp/${SCRIPT_NAME}.platform-api.XXXXX") || {
+        logMe "ERROR: Unable to create Platform API response file."
+        return 1
+    }
+
+    chmod 600 "$response_file" || {
+        logMe "ERROR: Unable to secure Platform API response file."
+        rm -f -- "$response_file"
+        return 1
+    }
+
+    {
+        JAMF_build_curl_args "$response_file"
+        curlArgs=("${CURL_ARGS[@]}")
+
+        curlArgs+=(
+            --write-out "%{http_code}"
+            --request GET
+            --header "Authorization: Bearer ${PLATFORM_ACCESS_TOKEN}"
+            --header "X-Environment-Id: ${PLATFORM_ENVIRONMENT_ID}"
+            --header "Accept: application/json"
+        )
+
+        http_status=$(curl "${curlArgs[@]}" "${PLATFORM_API_URL}/${api_endpoint#/}")
+        curl_status=$?
+
+        if (( curl_status != 0 )); then
+            logMe "ERROR: Platform API request failed. curl exit ${curl_status}"
+            return 1
+        fi
+
+        case "$http_status" in
+            2??)
+                ;;
+            *)
+                logMe "ERROR: Platform API returned HTTP ${http_status} for ${api_endpoint}"
+                return 1
+                ;;
+        esac
+
+        if [[ ! -s "$response_file" ]]; then
+            logMe "ERROR: Empty Platform API response."
+            return 1
+        fi
+
+        if ! jq -e . "$response_file" >/dev/null 2>&1; then
+            logMe "ERROR: Invalid Platform API JSON response."
+            return 1
+        fi
+
+        cat "$response_file"
+
+        return 0
+
+    } always {
+        rm -f -- "$response_file"
+    }
+}
+
+###############################################
+#
+# Blueprint Search functions
+#
+###############################################
+
+function retrieve_blueprints ()
+{
+    # PURPOSE:
+    # Retrieve all Jamf Platform Blueprints, populate the
+    # SwiftDialog list, and scan each Blueprint in parallel.
+    #
+    # RETURNS:
+    # 0 = Success
+    # 1 = Failure
+    #
+    # EXPECTED:
+    # BACKGROUND_TASKS
+    # searchString
+
+    local blueprintList=""
+    local blueprintPage=""
+    local filteredBlueprints=""
+    local blueprintCount=0
+    local totalCount=0
+    local page=0
+    local pageSize=100
+    local returnedCount=0
+    local -a blueprintIDs
+
+    logMe "Examining Jamf Blueprints."
+
+    #
+    # Ensure Platform API authentication is available.
+    #
+
+    if ! JAMF_PLATFORM_ensure_valid_token; then
+        logMe "ERROR: Unable to authenticate with the Platform API."
+        return 1
+    fi
+
+    #
+    # Retrieve all Blueprint pages.
+    #
+
+    blueprintList='{"results":[]}'
+
+    while true; do
+
+        if ! blueprintPage=$(JAMF_PLATFORM_retrieve_data_blob \
+            "blueprints/v1/blueprints?page=${page}&page-size=${pageSize}"); then
+
+            logMe "ERROR: Unable to retrieve Blueprint page ${page}."
+            return 1
+        fi
+
+        #
+        # Validate the response structure.
+        #
+
+        if ! print -r -- "$blueprintPage" |
+            jq -e '(.results | type == "array") and (.totalCount | type == "number")' >/dev/null 2>&1; then
+            logMe "ERROR: Invalid Blueprint response on page ${page}."
+            return 1
+        fi
+
+        returnedCount=$(print -r -- "$blueprintPage" | jq -r '.results | length')
+        totalCount=$(print -r -- "$blueprintPage" | jq -r '.totalCount')
+
+        #
+        # Append this page to the complete Blueprint list.
+        #
+
+        if ! blueprintList=$(jq -cn \
+            --argjson existing "$blueprintList" \
+            --argjson current "$blueprintPage" \
+            '$existing + {results: ($existing.results + $current.results)}'); then
+
+            logMe "ERROR: Unable to combine Blueprint pages."
+            return 1
+        fi
+
+        logMe "Retrieved ${returnedCount} Blueprints from page ${page}."
+
+        #
+        # Stop when all Blueprints have been retrieved.
+        #
+
+        local currentCount
+
+        currentCount=$(print -r -- "$blueprintList" | jq -r '.results | length')
+        if (( currentCount >= totalCount )); then
+            break
+        fi
+
+        if (( returnedCount == 0 )); then
+            logMe "ERROR: Blueprint pagination ended before all results were retrieved."
+            return 1
+        fi
+
+        (( page++ ))
+
+        #
+        # Refresh the token if necessary before the next page.
+        #
+
+        if ! JAMF_PLATFORM_ensure_valid_token; then
+            logMe "ERROR: Unable to refresh Platform API authentication."
+            return 1
+        fi
+
+    done
+
+    #
+    # Filter Blueprints with valid IDs and names.
+    #
+
+    if ! filteredBlueprints=$(print -r -- "$blueprintList" |
+        jq -c '
+            {
+                results: [
+                    .results[]
+                    | select(
+                        (.id | type) == "string"
+                        and
+                        (.id | length) > 0
+                        and
+                        (.name | type) == "string"
+                        and
+                        (.name | length) > 0
+                    )
+                ]
+            }
+        '); then
+
+        logMe "ERROR: Unable to prepare Blueprint data."
+        return 1
+    fi
+
+    #
+    # Extract Blueprint IDs from the same filtered dataset
+    # used to populate SwiftDialog.
+    #
+
+    blueprintIDs=("${(@f)$(print -r -- "$filteredBlueprints" | jq -r '.results[].id')}")
+    blueprintCount=${#blueprintIDs[@]}
+    if (( blueprintCount == 0 )); then
+        logMe "No valid Blueprints were returned by the Platform API."
+        return 1
+    fi
+
+    logMe "Found ${blueprintCount} Blueprints to examine."
+
+    #
+    # Create the SwiftDialog results list.
+    #
+
+    if ! create_listitem_list "The following ${blueprintCount} Blueprints are being examined for your search key: **${searchString}**" "json" ".results[].name" "$filteredBlueprints" "SF=rectangle.stack.fill,color=blue"; then
+        logMe "ERROR: Unable to create the Blueprint display list."
+        return 1
+    fi
+
+    #
+    # Scan all Blueprints in parallel.
+    #
+
+    if ! execute_blueprints_in_parallel "$BACKGROUND_TASKS" 0 "${blueprintIDs[@]}"; then
+        logMe "ERROR: One or more Blueprints could not be processed."
+        return 1
+    fi
+
+    #
+    # Complete the SwiftDialog progress display.
+    #
+
+    if ! update_display_list "progress" "" "" "Finished Scanning ${blueprintCount} Blueprints" "100"; then
+        logMe "WARNING: Unable to complete the Blueprint progress display."
+    fi
+
+    if ! update_display_list "buttonenable"; then
+        logMe "WARNING: Unable to enable the SwiftDialog completion button."
+    fi
+
+    logMe "Finished examining ${blueprintCount} Blueprints."
+    show_matches_first || logMe "WARNING: Unable to reorder completed results."
+
+    #
+    # Wait for the administrator to close SwiftDialog.
+    #
+
+    if [[ -n "${DIALOG_PROCESS:-}" ]] &&
+       kill -0 "$DIALOG_PROCESS" 2>/dev/null; then
+
+        wait "$DIALOG_PROCESS" 2>/dev/null
+    fi
+
+    return 0
+}
+
+function execute_blueprints_in_parallel ()
+{
+    # PURPOSE:
+    # Process Blueprints in parallel while limiting the
+    # number of concurrent workers.
+    #
+    # PARAMETERS:
+    # $1      = Maximum concurrent jobs
+    # $2      = Starting SwiftDialog index
+    # $3...$n = Blueprint UUIDs
+    #
+    # RETURNS:
+    # 0 = All Blueprint tasks succeeded
+    # 1 = One or more Blueprint tasks failed
+
+    local -i max_jobs="${1:-1}"
+    local -i failure_count=0
+    local -i blueprint_index="${2:-0}"
+
+    local blueprintID=""
+    local pid=""
+
+    local -a pids
+
+    shift 2
+
+    if (( max_jobs < 1 )); then
+        logMe "ERROR: Invalid parallel-job limit: ${max_jobs}"
+        return 1
+    fi
+
+    #
+    # Process each Blueprint.
+    #
+
+    for blueprintID in "$@"; do
+        extract_blueprint_details "$blueprintID" "$blueprint_index" &
+        pids+=("$!")
+        (( blueprint_index++ ))
+
+        #
+        # Wait when the worker limit is reached.
+        #
+
+        if (( ${#pids[@]} >= max_jobs )); then
+            for pid in "${pids[@]}"; do
+                if ! wait "$pid"; then
+                    (( failure_count++ ))
+                fi
+
+            done
+            pids=()
+        fi
+    done
+
+    #
+    # Wait for any remaining workers.
+    #
+
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then
+            (( failure_count++ ))
+        fi
+
+    done
+
+    if (( failure_count > 0 )); then
+        logMe "ERROR: ${failure_count} Blueprint task(s) failed."
+        return 1
+
+    fi
+
+    return 0
+}
+
+function extract_blueprint_details ()
+{
+    # PURPOSE:
+    # Retrieve an individual Blueprint from the Jamf Platform API,
+    # extract its configuration data, and search for the specified
+    # string.
+    #
+    # PARAMETERS:
+    # $1 = Blueprint UUID
+    # $2 = Zero-based SwiftDialog list index
+    #
+    # RETURNS:
+    # 0 = Blueprint processed successfully
+    # 1 = Retrieval, validation, or display failure
+
+    local blueprintID="${1:-}"
+    local blueprintIndex="${2:-}"
+    local blueprintJSON=""
+    local blueprintName=""
+    local blueprintContents=""
+
+    [[ -n "$blueprintID" ]] || return 1
+    [[ "$blueprintIndex" == <-> ]] || return 1
+
+    #
+    # Retrieve the Blueprint
+    #
+
+    if ! blueprintJSON=$(JAMF_PLATFORM_retrieve_data_blob "blueprints/v1/blueprints/${blueprintID}"); then
+        logMe "ERROR: Unable to retrieve Blueprint ID ${blueprintID}."
+        update_display_list "update" "$blueprintIndex" "Unable to retrieve Blueprint" "fail" || logMe "WARNING: Unable to update SwiftDialog for Blueprint ${blueprintID}."
+
+        return 1
+    fi
+
+    #
+    # Extract Blueprint name
+    #
+
+    if ! blueprintName=$(print -r -- "$blueprintJSON" |
+        jq -er '.name | strings | select(length > 0)'); then
+        logMe "ERROR: Blueprint ${blueprintID} did not contain a valid name."
+        update_display_list "update" "$blueprintIndex" "Invalid Blueprint data" "fail"
+        return 1
+    fi
+
+    #
+    # Extract configuration data from all Blueprint components.
+    #
+
+    if ! blueprintContents=$(print -r -- "$blueprintJSON" |
+        jq -cer '
+            [
+                .steps[]?
+                | .components[]?
+                | .configuration
+                | select(. != null)
+            ]
+            | select(length > 0)
+        '); then
+
+        logMe "Blueprint ${blueprintName} contains no available configuration data."
+        if ! update_display_list "update" "$blueprintIndex" "No configuration data" "pending"; then
+            logMe "ERROR: Unable to update SwiftDialog for Blueprint ${blueprintName}."
+            return 1
+        fi
+
+        return 0
+    fi
+
+    #
+    # Update the display before searching.
+    #
+
+    if ! update_display_list "update" "$blueprintIndex" "Working..." "wait"; then
+        logMe "ERROR: Unable to update SwiftDialog for Blueprint ${blueprintName}."
+        return 1
+    fi
+
+    #
+    # Search the Blueprint configuration contents.
+    #
+
+    if print -r -- "$blueprintContents" | grep -Fqi -- "$searchString"; then
+        logMe "Found search string in Blueprint: ${blueprintName}"
+        if ! update_display_list "update" "$blueprintIndex" "Found!" "success"; then
+            logMe "ERROR: Unable to update SwiftDialog for Blueprint ${blueprintName}."
+            return 1
+        fi
+
+    else
+
+        logMe "Not found in Blueprint: ${blueprintName}"
+        if ! update_display_list "update" "$blueprintIndex" "Not Found" "pending"; then
+            logMe "ERROR: Unable to update SwiftDialog for Blueprint ${blueprintName}."
+            return 1
+        fi
+
+    fi
+
+    return 0
+}
+
+###############################################
+#
+# Combined Configuration Profile and Blueprint Search
+#
+###############################################
+function retrieve_combined_search ()
+{
+    local profileList="" filteredProfiles=""
+    local blueprintList='{"results":[]}' blueprintPage="" filteredBlueprints=""
+    local page=0 pageSize=100 returnedCount=0 totalCount=0 currentCount=0
+    local profileCount=0 blueprintCount=0 totalItems=0
+    local baseJSON="" listItems=""
+    local -a profileIDs blueprintIDs
+
+    logMe "Preparing combined Configuration Profile and Blueprint search."
+
+    # Obtain both tokens before building the combined inventory.
+    JAMF_ensure_valid_token || return 1
+    JAMF_PLATFORM_check_credentials || return 1
+    JAMF_PLATFORM_ensure_valid_token || return 1
+
+    if ! profileList=$(JAMF_retrieve_data_blob "$JAMF_API_KEY" "json"); then
+        logMe "ERROR: Unable to retrieve Configuration Profile inventory."
+        return 1
+    fi
+    if ! filteredProfiles=$(print -r -- "$profileList" | jq -c '
+        [.os_x_configuration_profiles[]?
+         | select((.id | type) == "number" and
+                  (.name | type) == "string" and (.name | length) > 0)]
+    '); then
+        logMe "ERROR: Invalid Configuration Profile inventory."
+        return 1
+    fi
+    profileIDs=("${(@f)$(print -r -- "$filteredProfiles" | jq -r '.[].id')}")
+    profileCount=${#profileIDs[@]}
+
+    # Retrieve every Blueprint page before creating SwiftDialog.
+    while true; do
+        JAMF_PLATFORM_ensure_valid_token || return 1
+        if ! blueprintPage=$(JAMF_PLATFORM_retrieve_data_blob \
+            "blueprints/v1/blueprints?page=${page}&page-size=${pageSize}"); then
+            logMe "ERROR: Unable to retrieve Blueprint page ${page}."
+            return 1
+        fi
+        if ! print -r -- "$blueprintPage" | jq -e '
+            (.results | type == "array") and
+            (.totalCount | type == "number" and . >= 0)
+        ' >/dev/null 2>&1; then
+            logMe "ERROR: Invalid Blueprint inventory page ${page}."
+            return 1
+        fi
+        returnedCount=$(print -r -- "$blueprintPage" | jq -r '.results | length')
+        totalCount=$(print -r -- "$blueprintPage" | jq -r '.totalCount')
+        if ! blueprintList=$(jq -cn --argjson existing "$blueprintList" \
+            --argjson current "$blueprintPage" \
+            '{results: ($existing.results + $current.results)}'); then
+            logMe "ERROR: Unable to combine Blueprint pages."
+            return 1
+        fi
+        currentCount=$(print -r -- "$blueprintList" | jq -r '.results | length')
+        (( currentCount >= totalCount )) && break
+        if (( returnedCount == 0 )); then
+            logMe "ERROR: Blueprint pagination ended early."
+            return 1
+        fi
+        (( page++ ))
+    done
+
+    if ! filteredBlueprints=$(print -r -- "$blueprintList" | jq -c '
+        [.results[]
+         | select((.id | type) == "string" and (.id | length) > 0 and
+                  (.name | type) == "string" and (.name | length) > 0)]
+    '); then
+        logMe "ERROR: Unable to prepare Blueprint inventory."
+        return 1
+    fi
+    blueprintIDs=("${(@f)$(print -r -- "$filteredBlueprints" | jq -r '.[].id')}")
+    blueprintCount=${#blueprintIDs[@]}
+    totalItems=$(( profileCount + blueprintCount ))
+    if (( totalItems == 0 )); then
+        logMe "No Configuration Profiles or Blueprints were returned."
+        return 1
+    fi
+    logMe "Combined search: ${profileCount} Configuration Profiles and ${blueprintCount} Blueprints (${totalItems} total)."
+
+    # One list, with Configuration Profiles first and Blueprints second.
+    # Its ordering exactly matches the worker indexes below.
+    if ! listItems=$(jq -cn --argjson profiles "$filteredProfiles" \
+        --argjson blueprints "$filteredBlueprints" '
+        ([$profiles[] | {
+            title: ("[Profile] " + .name),
+            icon: "SF=gear.circle.fill,color=brown",
+            status: "pending", statustext: "Pending..."
+        }]) +
+        ([$blueprints[] | {
+            title: ("[Blueprint] " + .name),
+            icon: "SF=rectangle.stack.fill,color=blue",
+            status: "pending", statustext: "Pending..."
+        }])
+    '); then
+        logMe "ERROR: Unable to construct combined results list."
+        return 1
+    fi
+    if ! baseJSON=$(construct_dialog_header_settings \
+        "Searching ${profileCount} Configuration Profiles and ${blueprintCount} Blueprints for: **${searchString}**"); then
+        return 1
+    fi
+    if ! print -r -- "$baseJSON" | jq --argjson items "$listItems" \
+        '.button1disabled = true | .listitem = $items' > "$JSON_DIALOG_BLOB"; then
+        logMe "ERROR: Unable to write combined SwiftDialog JSON."
+        return 1
+    fi
+    jq -e . "$JSON_DIALOG_BLOB" >/dev/null 2>&1 || return 1
+    update_display_list "create" || return 1
+
+    local -i failed=0
+    if (( profileCount > 0 )); then
+        logMe "Scanning ${profileCount} Configuration Profiles."
+        JAMF_ensure_valid_token || return 1
+        execute_in_parallel "$BACKGROUND_TASKS" "${profileIDs[@]}" || failed=1
+    fi
+    if (( blueprintCount > 0 )); then
+        logMe "Scanning ${blueprintCount} Blueprints."
+        JAMF_PLATFORM_ensure_valid_token || return 1
+        execute_blueprints_in_parallel "$BACKGROUND_TASKS" "$profileCount" \
+            "${blueprintIDs[@]}" || failed=1
+    fi
+
+    update_display_list "progress" "" "" "Finished scanning ${profileCount} Profiles and ${blueprintCount} Blueprints" "100"
+    update_display_list "buttonenable"
+    logMe "Finished combined search: ${profileCount} Configuration Profiles, ${blueprintCount} Blueprints."
+    show_matches_first || logMe "WARNING: Unable to reorder completed results."
+    if [[ -n "${DIALOG_PROCESS:-}" ]] && kill -0 "$DIALOG_PROCESS" 2>/dev/null; then
+        wait "$DIALOG_PROCESS" 2>/dev/null
+    fi
+    return "$failed"
+}
+
 ###############################################
 #
 # Configuration Profile Search functions
 #
 ###############################################
-
 
 function retrieve_configuration_profiles ()
 {
@@ -1473,6 +2320,7 @@ function retrieve_configuration_profiles ()
     fi
 
     logMe "Finished examining ${profileCount} configuration profiles."
+    show_matches_first || logMe "WARNING: Unable to reorder completed results."
 
     if [[ -n "${DIALOG_PROCESS:-}" ]] &&
         kill -0 "$DIALOG_PROCESS" 2>/dev/null; then
@@ -1481,6 +2329,7 @@ function retrieve_configuration_profiles ()
 
     return 0
 }
+
 function extract_profile_details ()
 {
     local profileID="${1:-}"
@@ -1544,7 +2393,11 @@ function welcomemsg ()
     local temp=""
     local returnCode=0
     local -a MainDialogBody
-    message="Enter your criteria below to search thru all of your Configuration Profiles.  Searches are not case sensitive.  Results will be displayed on the next screen."
+    if (( PLATFORM_SEARCH_AVAILABLE )); then
+        message="Enter your search criteria and select where you would like to search. Searches are not case sensitive. Results will be displayed on the next screen."
+    else
+        message="Enter your search criteria. Only Configuration Profiles will be searched because Platform API access is unavailable. Searches are not case sensitive."
+    fi
 
 
 	MainDialogBody=(
@@ -1562,13 +2415,21 @@ function welcomemsg ()
         --infotext "${jamfpro_url}"
         --textfield "Search string",required,name=searchstring
         --width 820
-        --height 480
+        --height 500
         --ignorednd
         --json
         --quitkey 0
         --button1text "OK"
         --button2text "Cancel"
     )
+
+    if (( PLATFORM_SEARCH_AVAILABLE )); then
+        MainDialogBody+=(
+            --selecttitle "Search Location"
+            --selectvalues "Configuration Profiles,Blueprints,Both"
+            --selectdefault "Both"
+        )
+    fi
 
     # Example of appending items to the display array
     #    [[ ! -z "${SD_IMAGE_TO_DISPLAY}" ]] && MainDialogBody+=(--height 520 --image "${SD_IMAGE_TO_DISPLAY}")
@@ -1592,6 +2453,29 @@ function welcomemsg ()
         logMe "ERROR: No valid search string was provided."
         return 1
     fi
+    #
+    # Retrieve selected search location
+    #
+
+    if (( PLATFORM_SEARCH_AVAILABLE )); then
+        if ! searchLocation=$(print -r -- "$temp" |
+            jq -er '."SelectedOption" | strings | select(length > 0)'); then
+            logMe "ERROR: No valid search location was selected."
+            return 1
+        fi
+        case "$searchLocation" in
+            "Configuration Profiles"|"Blueprints"|"Both") ;;
+            *)
+                logMe "ERROR: Invalid search location: ${searchLocation}"
+                return 1
+                ;;
+        esac
+    else
+        searchLocation="Configuration Profiles"
+    fi
+
+    logMe "Search location selected: ${searchLocation}"
+
     return 0
 }
 
@@ -1687,7 +2571,41 @@ create_infobox_message
 
 OVERLAY_ICON=$(JAMF_which_self_service)
 
+# welcomemsg || cleanup_and_exit 1
+# JAMF_ensure_valid_token || cleanup_and_exit 1
+# retrieve_configuration_profiles || cleanup_and_exit 1
+# extract_blueprint_details "$BLUEPRINT_ID" 0
+# cleanup_and_exit 0
+
+# Platform credentials are optional. Test them once before showing search choices.
+PLATFORM_SEARCH_AVAILABLE=0
+if [[ -n "$PLATFORM_CLIENT_ID" && -n "$PLATFORM_CLIENT_SECRET" && -n "$PLATFORM_ENVIRONMENT_ID" ]]; then
+    if JAMF_PLATFORM_check_credentials && JAMF_PLATFORM_ensure_valid_token; then
+        PLATFORM_SEARCH_AVAILABLE=1
+        logMe "Platform API available; Blueprint search enabled."
+    else
+        logMe "WARNING: Platform API access unavailable. Continuing with Configuration Profiles only."
+        PLATFORM_ACCESS_TOKEN=""
+        PLATFORM_TOKEN_EXPIRES_EPOCH=0
+    fi
+else
+    logMe "INFO: Platform API credentials not provided; Configuration Profile search only."
+fi
+
 welcomemsg || cleanup_and_exit 1
-JAMF_ensure_valid_token || cleanup_and_exit 1
-retrieve_configuration_profiles || cleanup_and_exit 1
+
+case "$searchLocation" in
+    "Configuration Profiles")
+        JAMF_ensure_valid_token || cleanup_and_exit 1
+        retrieve_configuration_profiles || cleanup_and_exit 1
+        ;;
+    "Blueprints")
+        JAMF_PLATFORM_check_credentials || cleanup_and_exit 1
+        JAMF_PLATFORM_ensure_valid_token || cleanup_and_exit 1
+        retrieve_blueprints || cleanup_and_exit 1
+        ;;
+    "Both")
+        retrieve_combined_search || cleanup_and_exit 1
+        ;;
+esac
 cleanup_and_exit 0
