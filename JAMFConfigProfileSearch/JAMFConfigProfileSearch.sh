@@ -2592,20 +2592,30 @@ else
     logMe "INFO: Platform API credentials not provided; Configuration Profile search only."
 fi
 
-welcomemsg || cleanup_and_exit 1
+# Allow additional searches without restarting the script.
+# Cancel in welcomemsg() calls cleanup_and_exit 0.
+while true; do
+    # The next search must not inherit prior list commands or result statuses.
+    : > "$DIALOG_COMMAND_FILE" || cleanup_and_exit 1
+    rm -f -- "${RESULT_STATUS_DIR}"/*.json(N)
+    DIALOG_PROCESS=""
 
-case "$searchLocation" in
-    "Configuration Profiles")
-        JAMF_ensure_valid_token || cleanup_and_exit 1
-        retrieve_configuration_profiles || cleanup_and_exit 1
-        ;;
-    "Blueprints")
-        JAMF_PLATFORM_check_credentials || cleanup_and_exit 1
-        JAMF_PLATFORM_ensure_valid_token || cleanup_and_exit 1
-        retrieve_blueprints || cleanup_and_exit 1
-        ;;
-    "Both")
-        retrieve_combined_search || cleanup_and_exit 1
-        ;;
-esac
-cleanup_and_exit 0
+    welcomemsg || cleanup_and_exit 1
+
+    case "$searchLocation" in
+        "Configuration Profiles")
+            JAMF_ensure_valid_token || cleanup_and_exit 1
+            retrieve_configuration_profiles || cleanup_and_exit 1
+            ;;
+        "Blueprints")
+            JAMF_PLATFORM_check_credentials || cleanup_and_exit 1
+            JAMF_PLATFORM_ensure_valid_token || cleanup_and_exit 1
+            retrieve_blueprints || cleanup_and_exit 1
+            ;;
+        "Both")
+            retrieve_combined_search || cleanup_and_exit 1
+            ;;
+    esac
+
+    logMe "Search complete. Returning to the welcome screen."
+done
