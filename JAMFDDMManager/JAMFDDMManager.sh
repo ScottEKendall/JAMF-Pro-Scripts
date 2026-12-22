@@ -24,7 +24,7 @@
 #       Fixed historical comparisons to display newly added and
 #       removed Blueprints alongside existing deployment changes.
 #       Refined historical comparison status descriptions.
-# 1.2 - Changed display of blueprints in Single System function to show Blueprint name (Blueprint ID)
+# 1.2 - Changed display of blueprints in Single System function to show Blueprint name (Blueprint ID) and sort in alphabetical order by name
 
 ######################################################################################################
 #
@@ -5294,25 +5294,25 @@ function process_individual ()
     fi
 
     if (( ${#DDMBlueprintSuccess[@]} > 0 )); then
-        active_display="${(j:<br>:)DDMBlueprintSuccess}"
+        active_display="${(j:<br>:)${(@oi)DDMBlueprintSuccess}}"
     else
         active_display="None"
     fi
 
     if (( ${#DDMBlueprintFailed[@]} > 0 )); then
-        failed_display="${(j:<br>:)DDMBlueprintFailed}"
+        failed_display="${(j:<br>:)${(@oi)DDMBlueprintFailed}}"
     else
         failed_display="None"
     fi
 
     if (( ${#DDMBlueprintInvalid[@]} > 0 )); then
-        invalid_display="${(j:<br>:)DDMBlueprintInvalid}"
+        invalid_display="${(j:<br>:)${(@oi)DDMBlueprintInvalid}}"
     else
         invalid_display="None"
     fi
 
     if (( ${#DDMBlueprintInactive[@]} > 0 )); then
-        inactive_display="${(j:<br>:)DDMBlueprintInactive}"
+        inactive_display="${(j:<br>:)${(@oi)DDMBlueprintInactive}}"
         DDMInactiveReason=$(printf '%s' "$DDMKeys" | perl -ne 'print "$1\n" if /code=([^},]+)/')
         [[ -n "$DDMInactiveReason" ]] || DDMInactiveReason="None"
 
