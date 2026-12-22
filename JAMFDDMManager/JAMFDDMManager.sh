@@ -3,7 +3,7 @@
 # by: Scott Kendall
 #
 # Written: 12/14/2023
-# Last updated: 12/16/2026
+# Last updated: 12/22/2026
 #
 # JAMFDDMManager.sh
 #
@@ -24,6 +24,7 @@
 #       Fixed historical comparisons to display newly added and
 #       removed Blueprints alongside existing deployment changes.
 #       Refined historical comparison status descriptions.
+# 1.2 - Changed display of blueprints in Single System function to show Blueprint name (Blueprint ID)
 
 ######################################################################################################
 #
@@ -4068,7 +4069,7 @@ function show_blueprint_history ()
 
                 "**Improving:** \($r.summary.improving) | " +
                 "**Declining:** \($r.summary.declining) | " +
-                "**Unchanged:** \($r.summary.unchanged)<br>" +
+                "**Unchanged:** \($r.summary.unchanged) | " +
 
                 "**Data Warnings:** \($r.summary.dataWarnings) | " +
                 "**Added:** \($r.summary.added) | " +
@@ -4436,7 +4437,7 @@ function crossref_lookup ()
     # export results
     for item in "${target_list[@]}"; do
         if [[ -n ${xref[$item]-} ]]; then
-            reply+=("$item (${xref[$item]})")
+            reply+=("**${xref[$item]}** ($item)")
         else
             reply+=("$item")
         fi
@@ -5395,9 +5396,9 @@ function display_results ()
         --helpmessage "Add this URL prefix to the Blueprint ID to find the Blueprint details<br>${jamfpro_url}/view/mfe/blueprints/"
         --button1text "OK"
         --ontop
+        --resizable
         --width 900
         --height 750
-        --moveable
     )
 
     if [[ "$action_type" == "View" ]] && blueprint_links_available; then
@@ -5465,7 +5466,8 @@ function open_blueprint_links ()
     for item in "${all_blueprints[@]}"; do
         [[ -n "$item" && "$item" != "None" ]] || continue
 
-        blueprint_id="${item%% \(*}"
+        blueprint_id="${item##*\(}"
+        blueprint_id="${blueprint_id%\)}"
         [[ -n "$blueprint_id" ]] && open "${jamfpro_url%/}/view/mfe/blueprints/${blueprint_id}"
     done
 }

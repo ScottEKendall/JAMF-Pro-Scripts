@@ -464,6 +464,7 @@ It's important to note that the Jamf API does not offer simple endpoints to:
 ||       Fixed historical comparisons to display newly added and
 ||       removed Blueprints alongside existing deployment changes.
 ||       Refined historical comparison status descriptions.
+| **1.2** | Changed display of blueprints in Single System function to show Blueprint name (Blueprint ID)
 
 
 ## Operational notes
